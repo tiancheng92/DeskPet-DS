@@ -131,8 +131,8 @@ enum PerformanceMode: String, Codable, CaseIterable, Sendable {
 
 @MainActor
 final class Pet {
-    static let motionFPS = 60
-    static let idleFPS = Clip.movieFPS
+    static let motionFPS = PetFrameRatePolicy.motionFPS
+    static let idleFPS = PetFrameRatePolicy.idleFPS
 
     struct CornerVisit {
         let screen: CGRect, from: CGPoint, home: CGPoint
@@ -361,61 +361,37 @@ final class Pet {
         lastHitTest = nil
     }
 
-    func preferredMotionFPS(screenMaximum: Int) -> Int {
-        let baseCap = screenMaximum > 0 ? screenMaximum : Self.motionFPS
-        let cap = criticalThermalState ? min(30, baseCap) : baseCap
-        if blinkTravel != nil {
-            return min(Self.motionFPS, cap)
-        }
-        if motion.active || activity == .walk || isWindowRecentlyMoving {
-            return min(120, cap)
-        }
-        if systemResting {
-            return activity == .sleep ? 4 : min(Self.motionFPS, cap)
-        }
-        if activity == .sleep {
-            return 12
-        }
+    private func frameRateState(screenMaximum: Int) -> PetFrameRateState {
         let now = ProcessInfo.processInfo.systemUptime
-        let squashing = now - squashStarted >= 0 && now - squashStarted < 0.25
-        let activeExpressive = activity != .idle || activeReaction != nil || perchState.perchedPose
-        if peeking || squashing || perchState.windowTravel != nil || gameState != nil || activeExpressive {
-            return min(Self.motionFPS, cap)
-        }
-        if performanceMode == .eco30 {
-            return min(30, cap)
-        }
-        if performanceMode == .smartPower && (ProcessInfo.processInfo.isLowPowerModeEnabled || now - lastActiveAt > 25) {
-            return min(30, cap)
-        }
-        return min(idleClip.clipFPS, cap)
+        return PetFrameRateState(
+            screenMaximum: screenMaximum,
+            criticalThermal: criticalThermalState,
+            activity: activity,
+            blinking: blinkTravel != nil,
+            dragging: motion.active,
+            windowRecentlyMoving: isWindowRecentlyMoving,
+            systemResting: systemResting,
+            squashing: SquashStretch.isBoosting(elapsed: now - squashStarted),
+            reacting: activeReaction != nil,
+            perchedPose: perchState.perchedPose,
+            peeking: peeking,
+            windowTravel: perchState.windowTravel != nil,
+            inMiniGame: gameState != nil,
+            hasParticles: (view.scene?.children.count ?? 0) > 1,
+            performanceMode: performanceMode,
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            idleSeconds: now - lastActiveAt,
+            idleClipFPS: idleClip.clipFPS
+        )
     }
 
-    /// Separate GPU render FPS from CADisplayLink window-motion FPS:
-    /// Defaults to native 60fps (`smooth60`), with optional smart-power / eco 30fps (exact 1/2 of 60Hz, zero judder).
+    func preferredMotionFPS(screenMaximum: Int) -> Int {
+        PetFrameRatePolicy.motion(frameRateState(screenMaximum: screenMaximum))
+    }
+
+    /// Separate GPU render FPS from CADisplayLink window-motion FPS (see `PetFrameRatePolicy.render`).
     func preferredRenderFPS(screenMaximum: Int) -> Int {
-        let baseCap = screenMaximum > 0 ? screenMaximum : Self.motionFPS
-        let cap = criticalThermalState ? min(30, baseCap) : baseCap
-        if systemResting {
-            return activity == .sleep ? 4 : min(Self.idleFPS, cap)
-        }
-        if activity == .sleep {
-            return 12
-        }
-        if performanceMode == .eco30 {
-            return min(30, cap)
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        let squashing = now - squashStarted >= 0 && now - squashStarted < 0.25
-        let hasParticles = (view.scene?.children.count ?? 0) > 1
-        let activeExpressive = activity != .idle || activeReaction != nil || perchState.perchedPose || motion.active || blinkTravel != nil
-        if peeking || squashing || hasParticles || perchState.windowTravel != nil || gameState != nil || activeExpressive {
-            return min(Self.motionFPS, cap)
-        }
-        if performanceMode == .smartPower && (ProcessInfo.processInfo.isLowPowerModeEnabled || now - lastActiveAt > 25) {
-            return min(30, cap)
-        }
-        return min(idleClip.clipFPS, cap)
+        PetFrameRatePolicy.render(frameRateState(screenMaximum: screenMaximum))
     }
 
     private var activeReaction: (action: Activity, clip: Clip, started: TimeInterval, calibrated: Bool)? {
@@ -427,7 +403,7 @@ final class Pet {
     }
     var reaction: Activity? { activeReaction?.action }
     private var squashStarted = -Double.infinity
-    private var squashDepth = 0.45
+    private var squashDepth = SquashStretch.clickDepth
     private var scoredGrab = false
     private var facingRight = false
     let idleClip: Clip
@@ -457,7 +433,7 @@ final class Pet {
         (false, false, 1, nil, nil)
     }
     private var lastStroke = -Double.infinity
-    private var recentClicks: [TimeInterval] = []
+    private var pokes = RapidPokeCounter()
     var chatVisible: () -> Bool = { false }
     var sleepChanged: ((Bool) -> Void)?
 
@@ -467,8 +443,9 @@ final class Pet {
     // In this side profile the mittens are below the chin, to the left of the torso.
     private static let mittenPoses: [SKWarpGeometryGrid] = {
         let grid = SKWarpGeometryGrid(columns: 8, rows: 12)
-        return (-6...6).map { step in
-            let amount = Float(step) / 6
+        let half = CornerPeek.poseCount / 2
+        return (-half...half).map { step in
+            let amount = Float(step) / Float(half)
             let positions = (0..<grid.vertexCount).map { index -> SIMD2<Float> in
                 var p = grid.sourcePosition(at: index)
                 let weight = max(0, 1 - abs(p.x - 0.31) / 0.19) * max(0, 1 - abs(p.y - 0.32) / 0.10)
@@ -654,10 +631,10 @@ final class Pet {
             markUserActivity(now: now)
             guard canDrag else { scoredGrab = false; return }
             let speed = hypot(motion.velocity.dx, motion.velocity.dy)
-            scoredGrab = motion.flying && speed >= 400
+            scoredGrab = ThrowCatch.isScored(flying: motion.flying, speed: speed)
             if scoredGrab {
                 caught?()
-                let score = max(1, Int((speed / 100 * 462 / interactionWidth).rounded()))
+                let score = ThrowCatch.points(speed: speed, interactionWidth: interactionWidth)
                 let label = SKLabelNode(text: "+\(score)")
                 label.fontName = NSFont.deskPetUI.fontName
                 label.fontSize = NSFont.deskPetUI.pointSize
@@ -703,16 +680,9 @@ final class Pet {
             } else {
                 throwState.dragHome = nil
                 // Soft magnetic snap when released within 14pt of a screen edge (skip during self-test exact coordinates).
-                if metalView != nil, perchState.target == nil, !perchState.cornerDock {
-                    var snapped = panel.frame.origin
-                    let sz = panel.frame.size
-                    let snapDist: CGFloat = 14
-                    if abs(snapped.x - area.minX) <= snapDist { snapped.x = area.minX }
-                    else if abs((area.maxX - sz.width) - snapped.x) <= snapDist { snapped.x = area.maxX - sz.width }
-                    if abs(snapped.y - area.minY) <= snapDist { snapped.y = area.minY }
-                    if snapped != panel.frame.origin {
-                        panel.setFrameOrigin(bounded(snapped, size: sz, area: area))
-                    }
+                if metalView != nil, perchState.target == nil, !perchState.cornerDock,
+                   let snapped = EdgeSnap.target(for: panel.frame.origin, size: panel.frame.size, area: area) {
+                    panel.setFrameOrigin(snapped)
                 }
             }
             activeReaction = nil
@@ -727,22 +697,20 @@ final class Pet {
             guard activity != .wake, perch == nil else { return }
             if !scoredGrab {
                 let now = ProcessInfo.processInfo.systemUptime
-                recentClicks.removeAll { now - $0 > 4.0 }
-                recentClicks.append(now)
                 let action: Activity?
-                if recentClicks.count >= 4 {
-                    action = [.pout, .startled, .tail, .overheadSmash].randomElement()
-                    if recentClicks.count >= 5 {
-                        recentClicks.removeAll()
-                        rapidPoked?()
-                    }
-                } else {
+                switch pokes.register(at: now) {
+                case .normal:
                     action = Activity.clicks.randomElement()
+                case .annoyed:
+                    action = [.pout, .startled, .tail, .overheadSmash].randomElement()
+                case .fedUp:
+                    action = [.pout, .startled, .tail, .overheadSmash].randomElement()
+                    rapidPoked?()
                 }
                 if let action {
                     react(action, now: now)
                     squashStarted = now
-                    squashDepth = 0.45
+                    squashDepth = SquashStretch.clickDepth
                 }
             }
         }
@@ -1098,7 +1066,7 @@ final class Pet {
         let from = visit.exit?.from ?? visit.from
         let destination = visit.exit == nil ? end : cornerReturn(visit, size: size)
         let dx = destination.x - from.x, dy = destination.y - from.y
-        let duration = min(1.2, hypot(dx, dy) / max(1000, size.width * 5))
+        let duration = CornerPeek.runDuration(distance: hypot(dx, dy), petWidth: size.width)
         let emergeDuration = visit.exit == nil ? 0.0 : 0.85
         let elapsed = max(0, now - (visit.exit?.time ?? visit.start))
         let runTime = elapsed - emergeDuration
@@ -1138,15 +1106,7 @@ final class Pet {
             if !hovering { visit.waitForPointerExit = false }
             if hovering && !visit.waitForPointerExit { visit.hoverUntil = now + 0.32 }
             let goal = chat || now < visit.hoverUntil ? 0.0 : 1.0
-            let damping = 6.0
-            let delta = visit.hidden - goal, slope = visit.velocity + damping * delta
-            let decay = exp(-damping * dt)
-            visit.hidden = goal + (delta + slope * dt) * decay
-            visit.velocity = (visit.velocity - damping * slope * dt) * decay
-            if abs(visit.hidden - goal) < 0.001 && abs(visit.velocity) < 0.012 {
-                visit.hidden = goal
-                visit.velocity = 0
-            }
+            (visit.hidden, visit.velocity) = CornerPeek.spring(hidden: visit.hidden, velocity: visit.velocity, goal: goal, dt: dt)
             let startX = size.width * (0.5 + (duration == 0 ? visit.initialOffset : 0))
             let originX = startX + (openX - startX) * easedArrival
             x = originX + (tuckedX - originX) * visit.hidden
@@ -1158,10 +1118,9 @@ final class Pet {
         sprite.xScale = 1
         sprite.yScale = 1
         sprite.position = CGPoint(x: x, y: size.height / 2)
-        let beat = max(0, now - visit.start - duration - 0.28).truncatingRemainder(dividingBy: 2.8)
-        if visit.hidden == 1 && now >= visit.hoverUntil && beat < 1.1 && !reduceMotionEnabled {
-            let wave = sin(beat * 4 * .pi / 1.1) * sin(beat * .pi / 1.1)
-            let pose = Self.mittenPoses[6 + Int((6 * wave).rounded())]
+        let beat = CornerPeek.waveBeat(sinceSettled: now - visit.start - duration - 0.28)
+        if visit.hidden == 1 && now >= visit.hoverUntil && !reduceMotionEnabled, let wave = CornerPeek.mittenPoseIndex(beat: beat) {
+            let pose = Self.mittenPoses[wave]
             if sprite.warpGeometry !== pose { sprite.warpGeometry = pose }
         } else if sprite.warpGeometry != nil { sprite.warpGeometry = nil }
         if let since = visit.idleSince {
@@ -1300,41 +1259,15 @@ final class Pet {
         perchState.windowID = windowID
         perchState.lastWindowFrame = frame
         perchState.travelMaxY = screen.maxY - size.height
-        let foot = Clip.footMargin * size.height / Clip.canvas.height
-        let topY = bounded(CGPoint(x: screen.minX, y: frame.maxY - foot), size: size, area: screen).y
-        perchState.edgeBaseY = max(screen.minY, frame.minY - size.height / 2)
-        let leftRoom = frame.minX - screen.minX, rightRoom = screen.maxX - frame.maxX
-        let needed = size.width * 0.60
-        let leftEdgeX = bounded(CGPoint(x: frame.minX - size.width * 0.10 - size.width / 2, y: 0), size: size, area: screen).x
-        let rightEdgeX = bounded(CGPoint(x: frame.maxX + size.width * 0.10 - size.width / 2, y: 0), size: size, area: screen).x
-        let inset = min(36, frame.width * 0.18)
-        let leftSeatX = bounded(CGPoint(x: frame.minX + inset - size.width / 2, y: 0), size: size, area: screen).x
-        let rightSeatX = bounded(CGPoint(x: frame.maxX - inset - size.width / 2, y: 0), size: size, area: screen).x
-        if throwState.caughtEdge == .left || throwState.caughtEdge == .right {
-            perchState.sideFacesRight = throwState.caughtEdge == .left
-        } else if wasTrackingSameWindow && (perchState.sideFacesRight ? leftRoom : rightRoom) >= needed {
-            // Keep the chosen rim sticky on the same window so dragging never ping-pongs sides.
-        } else if min(leftRoom, rightRoom) >= needed {
-            // Pick the strictly shortest path from the pet's current position.
-            let current = panel.frame.origin
-            let leftCost: CGFloat
-            let rightCost: CGFloat
-            if current.y >= topY - 24 {
-                leftCost = hypot(leftSeatX - current.x, topY - current.y)
-                rightCost = hypot(rightSeatX - current.x, topY - current.y)
-            } else {
-                leftCost = abs(leftEdgeX - current.x) + abs(leftSeatX - leftEdgeX)
-                rightCost = abs(rightEdgeX - current.x) + abs(rightSeatX - rightEdgeX)
-            }
-            perchState.sideFacesRight = leftCost <= rightCost
-        } else {
-            perchState.sideFacesRight = leftRoom > rightRoom
-        }
-        let side: CGFloat = perchState.sideFacesRight ? -1 : 1
-        let rim = perchState.sideFacesRight ? frame.minX : frame.maxX
-        perchState.edgeX = perchState.sideFacesRight ? leftEdgeX : rightEdgeX
-        let seat = throwState.caughtEdge == .top ? frame.minX + frame.width * throwState.topFraction : rim - side * inset
-        let point = bounded(CGPoint(x: seat - size.width / 2, y: frame.maxY - foot), size: size, area: screen)
+        let rim = PerchRim(frame: frame, screen: screen, petSize: size)
+        perchState.edgeBaseY = rim.edgeBaseY
+        perchState.sideFacesRight = rim.facesRight(
+            from: panel.frame.origin,
+            caughtEdge: throwState.caughtEdge,
+            sticky: wasTrackingSameWindow ? perchState.sideFacesRight : nil
+        )
+        perchState.edgeX = rim.edgeX(facesRight: perchState.sideFacesRight)
+        let point = rim.seat(facesRight: perchState.sideFacesRight, caughtEdge: throwState.caughtEdge, topFraction: throwState.topFraction)
         let arriving = perchState.target == nil || modeChanged
         perchState.target = point
         if arriving || perchState.resumeClimb {
@@ -1478,31 +1411,9 @@ final class Pet {
     /// to a nearby clear spot right beside it so she stays visible and ready to interact.
     func stepAside(from obstacle: CGRect, on desktop: CGRect) {
         guard !systemResting, !activity.isSleeping, !peeking, gameState == nil else { return }
-        let avoid = obstacle.insetBy(dx: -12, dy: -12)
+        let avoid = StepAside.avoidance(for: obstacle)
         guard characterFrame.intersects(avoid) || panel.frame.insetBy(dx: 24, dy: 24).intersects(avoid) else { return }
-        let size = panel.frame.size
-        let candidates: [CGPoint] = [
-            CGPoint(x: obstacle.minX - size.width + 18, y: obstacle.minY),
-            CGPoint(x: obstacle.maxX - size.width, y: obstacle.maxY + 8),
-            CGPoint(x: obstacle.minX, y: obstacle.maxY + 8),
-            CGPoint(x: obstacle.maxX + 12, y: obstacle.minY)
-        ]
-        var destination = bounded(candidates[0], size: size, area: desktop)
-        var bestOverlap = CGFloat.infinity
-        for raw in candidates {
-            let candidate = bounded(raw, size: size, area: desktop)
-            let petBox = CGRect(origin: candidate, size: size).insetBy(dx: 24, dy: 24)
-            let inter = petBox.intersection(avoid)
-            if inter.isNull || inter.width <= 0 || inter.height <= 0 {
-                destination = candidate
-                break
-            }
-            let overlap = inter.width * inter.height
-            if overlap < bestOverlap {
-                bestOverlap = overlap
-                destination = candidate
-            }
-        }
+        let destination = StepAside.destination(beside: obstacle, petSize: panel.frame.size, desktop: desktop)
         guard hypot(destination.x - panel.frame.origin.x, destination.y - panel.frame.origin.y) >= 8 else { return }
         pending = [Activity.waitForFood.file]
         if perchState.cornerDock || perchState.target != nil {
@@ -1612,13 +1523,9 @@ final class Pet {
         crossings = []
         crossingTime = 0
         if action.isShortWalk && !positionLocked() && perchState.homeBeforeWatching == nil && !perchState.cornerDock {
-            let limits: ClosedRange<CGFloat> = action == .floatStep ? 40...120 : (action == .happyTrot ? 80...260 : 60...240)
-            let distance = CGFloat.random(in: limits) * panel.frame.width / 462
-            let left = origin.x - area.minX, right = area.maxX - panel.frame.width - origin.x
-            if facingRight && right < distance { facingRight = false }
-            else if !facingRight && left < distance { facingRight = true }
+            let distance = CGFloat.random(in: ShortWalk.strideRange(for: action)) * panel.frame.width / 462
+            (target, facingRight) = ShortWalk.plan(from: origin, facingRight: facingRight, distance: distance, area: area, petWidth: panel.frame.width)
             mirrored = facingRight
-            target.x += facingRight ? min(distance, max(0, right)) : -min(distance, max(0, left))
         }
         if action == .walk, let explicitTarget {
             target = explicitTarget
@@ -1799,23 +1706,16 @@ final class Pet {
             }
             if wasFlying && !motion.flying { throwState.dragHome = nil }
             panel.setFrameOrigin(motion.position)
-            if motion.landingSpeed > 300 {
+            if motion.landingSpeed > SquashStretch.landingThreshold {
                 squashStarted = now
-                squashDepth = 0.45 * min(1, (motion.landingSpeed - 300) / 1200)
+                squashDepth = SquashStretch.landingDepth(speed: motion.landingSpeed)
             }
             if wasFlying && !motion.flying && !pending.isEmpty { advance(); return }
-            if impact >= 1200 && reaction != .impact {
-                react(.impact, now: now)
-            } else if motion.landingSpeed >= 650 && motion.landingSpeed < 1200 && reaction == nil {
-                react(.gravitySquash, now: now)
+            if let landing = SquashStretch.landingReaction(impact: impact, landingSpeed: motion.landingSpeed, current: reaction) {
+                react(landing, now: now)
             }
         }
-        let u = (now - squashStarted) / 0.22
-        var scale = 1.0
-        if u >= 0 && u < 1 && !reduceMotionEnabled {
-            if u < 0.45 { scale -= squashDepth * pow(u / 0.45, 2) }
-            else { let p = (u - 0.45) / 0.55 - 1; scale += squashDepth * (2.70158 * p * p * p + 1.70158 * p * p) }
-        }
+        let scale = SquashStretch.scale(elapsed: now - squashStarted, depth: squashDepth, reduceMotion: reduceMotionEnabled)
         let centerY = size.height * (Clip.footMargin / Clip.canvas.height + (0.5 - Clip.footMargin / Clip.canvas.height) * scale)
         if sprite.yScale != scale { sprite.yScale = scale }
         if sprite.position.y != centerY { sprite.position.y = centerY }
@@ -1937,8 +1837,7 @@ final class Pet {
             return
         }
         if perchState.perchedPose {
-            let beat = (elapsed * Clip.fps).truncatingRemainder(dividingBy: 84)
-            let pose = beat < 64 ? 48 + 5 * sin(beat * 2 * .pi / 64) : 48 - 12 * sin((beat - 64) * .pi / 20)
+            let pose = PerchedBreathing.pose(elapsed: elapsed)
             let frame = Int(floor(pose))
             lastFrame = Int(pose.rounded())
             display(currentClip, sample: currentClip.sample(forPose: frame, fraction: pose - Double(frame)))
