@@ -91,7 +91,7 @@ extension ChatPanel {
         private let code: String
         private let button = NSButton()
         private let defaultTitle: String
-        private var resetWork: DispatchWorkItem?
+        private var resetWork: Task<Void, Never>?
 
         init(language: String, code: String, index: Int, total: Int) {
             self.code = code
@@ -143,15 +143,12 @@ extension ChatPanel {
             button.title = "已复制"
             button.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制")
             resetWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.button.title = self.defaultTitle
-                    self.button.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制代码")
-                }
+            resetWork = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1.8))
+                guard !Task.isCancelled, let self else { return }
+                self.button.title = self.defaultTitle
+                self.button.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制代码")
             }
-            resetWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
         }
     }
 

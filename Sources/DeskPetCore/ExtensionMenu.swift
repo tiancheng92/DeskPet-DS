@@ -128,10 +128,12 @@ extension DeskPet {
         loaded.onStoreError = { [weak self] error in
             self?.reportStoreError(error)
         }
-        // The 更多开关 submenu can change these switches too; re-mirror them whenever the menu closes.
-        NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: menu, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.syncChatReminders() }
+        loaded.onChatFontScaleChange = { [weak self] scale in
+            self?.chat.chatFontScale = CGFloat(scale)
+            self?.persistChatFontScale(scale)
         }
+        loaded.setChatFontScale(Double(chat.chatFontScale))
+        // The 更多开关 menu actions call `syncChatReminders()` themselves, so an open pane stays in sync.
         syncChatReminders()
         return loaded
     }

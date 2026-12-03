@@ -808,6 +808,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         deskPet?.pet.endGamePose()
         deskPet?.endGameSpeech()
         deskPet?.miniGames = nil
+        deskPet?.invalidateFullScreen()
     }
 }
 

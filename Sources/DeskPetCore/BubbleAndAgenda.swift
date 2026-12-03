@@ -93,6 +93,7 @@ extension DeskPet {
             refreshAgendaBubbles()
             if enabled { checkAgenda() }
             else { agendaItem.toolTip = nil }
+            syncChatReminders()
         } catch { reportStoreError(error) }
     }
 
@@ -132,7 +133,7 @@ extension DeskPet {
     private func saveAgenda(_ next: AgendaInbox) {
         guard let store else { return }
         do {
-            try store.set(JSONEncoder().encode(next), for: "agenda.inbox")
+            try store.setValue(next, for: "agenda.inbox")
             agendaInbox = next
             refreshAgendaBubbles()
         } catch { reportStoreError(error) }

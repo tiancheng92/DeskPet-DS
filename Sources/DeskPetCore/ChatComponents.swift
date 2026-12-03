@@ -167,7 +167,7 @@ final class MessageInput: NSTextView {
 
 final class ReplyCopyButton: NSButton {
     var reply: String
-    private var resetWork: DispatchWorkItem?
+    private var resetWork: Task<Void, Never>?
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
 
     init(reply: String) {
@@ -196,11 +196,11 @@ final class ReplyCopyButton: NSButton {
         image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制")
         toolTip = "已复制到剪贴板"
         resetWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in self?.resetAppearance() }
+        resetWork = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            self?.resetAppearance()
         }
-        resetWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
     }
 }
 

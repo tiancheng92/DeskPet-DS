@@ -323,7 +323,7 @@ enum DeepSeek {
                 let definition = tool.definition
                 tools.append(Tool(name: tool.rawValue, description: definition.description, parameters: definition.parameters) { args in
                     try Task.checkCancellation()
-                    await status((tool.requiresApproval ? "正在准备" : (tool == .biliScroll ? "正在刷" : "正在查询")) + tool.title + "…")
+                    await status(tool.statusText)
                     return .string(try await tool.call(args.objectValue ?? [:], key: key, session: session, store: store, authorize: authorize, status: status))
                 })
             }

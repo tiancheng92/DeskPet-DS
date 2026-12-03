@@ -137,11 +137,11 @@ final class AttendanceReminder: ObservableObject {
     init(store: ChatStore, session: URLSession = .shared) throws {
         self.store = store
         self.session = session
-        state = try store.setting("attendance.v1").map { try JSONDecoder().decode(State.self, from: $0) } ?? State()
+        state = try store.value(State.self, for: "attendance.v1") ?? State()
     }
 
     private func save(_ next: State) throws {
-        try store.set(JSONEncoder().encode(next), for: "attendance.v1")
+        try store.setValue(next, for: "attendance.v1")
         state = next
     }
 

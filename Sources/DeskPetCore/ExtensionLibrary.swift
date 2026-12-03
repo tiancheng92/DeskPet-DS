@@ -166,17 +166,17 @@ final class ExtensionLibrary: ObservableObject {
         biliScroll = BiliScrollManager(store: store)
         let saved = try store.setting("pet.sizePercent").flatMap { Int(String(decoding: $0, as: UTF8.self)) } ?? 100
         sizePercent = min(200, max(50, saved))
-        config = try store.setting("extensions.v1").map { try JSONDecoder().decode(ExtensionConfig.self, from: $0) } ?? ExtensionConfig()
+        config = try store.value(ExtensionConfig.self, for: "extensions.v1") ?? ExtensionConfig()
         memories = try store.memories()
-        affection = try store.setting("pet.affection.v1").map { try JSONDecoder().decode(AffectionState.self, from: $0) } ?? AffectionState()
-        hotKeys = try store.setting("pet.hotkeys.v1").map { try JSONDecoder().decode(HotKeyConfig.self, from: $0) } ?? HotKeyConfig()
-        let rawCompanion = try store.setting("pet.companion.v1").map { try JSONDecoder().decode(CompanionConfig.self, from: $0) } ?? CompanionConfig()
+        affection = try store.value(AffectionState.self, for: "pet.affection.v1") ?? AffectionState()
+        hotKeys = try store.value(HotKeyConfig.self, for: "pet.hotkeys.v1") ?? HotKeyConfig()
+        let rawCompanion = try store.value(CompanionConfig.self, for: "pet.companion.v1") ?? CompanionConfig()
         var loadedCompanion = rawCompanion
         loadedCompanion.prune()
         var pruneError: Error?
         if loadedCompanion != rawCompanion {
             // Pruning is idempotent, so a failed write only means it runs again next launch.
-            do { try store.set(JSONEncoder().encode(loadedCompanion), for: "pet.companion.v1") }
+            do { try store.setValue(loadedCompanion, for: "pet.companion.v1") }
             catch { pruneError = error }
         }
         companion = loadedCompanion
@@ -339,7 +339,7 @@ final class ExtensionLibrary: ObservableObject {
     func update(_ modify: (inout ExtensionConfig) -> Void) throws {
         var next = config
         modify(&next)
-        try store.set(JSONEncoder().encode(next), for: "extensions.v1")
+        try store.setValue(next, for: "extensions.v1")
         config = next
         changed?()
     }
@@ -347,7 +347,7 @@ final class ExtensionLibrary: ObservableObject {
     func feed(_ snack: SnackItem, now: Date = Date()) throws -> (leveledUp: Bool, tier: BondTier) {
         var next = affection
         let result = next.feed(snack, now: now)
-        try store.set(JSONEncoder().encode(next), for: "pet.affection.v1")
+        try store.setValue(next, for: "pet.affection.v1")
         affection = next
         affectionChanged?(next)
         return result
@@ -356,12 +356,12 @@ final class ExtensionLibrary: ObservableObject {
     func markBirthdayGreeted(year: Int) throws {
         var next = affection
         next.lastBirthdayGreetedYear = year
-        try store.set(JSONEncoder().encode(next), for: "pet.affection.v1")
+        try store.setValue(next, for: "pet.affection.v1")
         affection = next
     }
 
     func setHotKeys(_ next: HotKeyConfig) throws {
-        try store.set(JSONEncoder().encode(next), for: "pet.hotkeys.v1")
+        try store.setValue(next, for: "pet.hotkeys.v1")
         hotKeys = next
         hotKeysChanged?(next)
     }
@@ -370,14 +370,14 @@ final class ExtensionLibrary: ObservableObject {
         var next = companion
         modify(&next)
         next.prune()
-        try store.set(JSONEncoder().encode(next), for: "pet.companion.v1")
+        try store.setValue(next, for: "pet.companion.v1")
         companion = next
         companionChanged?(next)
     }
 
     func setBirthday(_ value: BirthdayDate?) throws {
         if let value {
-            try store.set(JSONEncoder().encode(value), for: "pet.birthday.v1")
+            try store.setValue(value, for: "pet.birthday.v1")
         } else {
             try store.set(Data(), for: "pet.birthday.v1")
         }

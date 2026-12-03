@@ -453,6 +453,7 @@ extension DeskPet {
         watch.nextPoll = .distantPast
         if stoppingSubtitles && unprompted { cancelRequest() }
         if !watch.enabled { pet.follow(nil, on: .zero) }
+        syncChatReminders()
     }
 
     func bestScreen(for frame: CGRect) -> NSScreen? {

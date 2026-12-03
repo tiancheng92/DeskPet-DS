@@ -51,9 +51,22 @@ extension DeskPet {
         }
     }
 
+    static let chatFontScaleKey = "chat.fontScale"
+
+    /// Saves the chat font scale (changed with ⌘+ / ⌘− in the chat or in settings) and mirrors it into settings.
+    func persistChatFontScale(_ scale: Double) {
+        library?.setChatFontScale(scale)
+        do { try store?.setValue(scale, for: Self.chatFontScaleKey) }
+        catch { reportStoreError(error) }
+    }
+
     func restorePanelPreferences(from database: ChatStore, hasScreenAccess: () -> Bool = CGPreflightScreenCaptureAccess) throws {
+        if let scale = try database.value(Double.self, for: Self.chatFontScaleKey), scale.isFinite {
+            chat.chatFontScale = CGFloat(scale)
+        }
+        chat.fontScaleChanged = { [weak self] scale in self?.persistChatFontScale(Double(scale)) }
         chat.sizeChanged = { [weak self] size in
-            do { try database.set(JSONEncoder().encode(size), for: "chat.size") }
+            do { try database.setValue(size, for: "chat.size") }
             catch { self?.reportStoreError(error) }
         }
         if let data = try database.setting("chat.size"),

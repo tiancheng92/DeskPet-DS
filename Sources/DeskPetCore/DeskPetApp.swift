@@ -308,12 +308,11 @@ final class DeskPet: NSObject, NSApplicationDelegate {
 
     private func updateMotionRate(_ link: CADisplayLink) {
         let screenMax = cachedScreenMaxFPS
-        let motionFPS = pet.preferredMotionFPS(screenMaximum: screenMax)
+        let (motionFPS, renderFPS) = pet.preferredFrameRates(screenMaximum: screenMax)
         if link.preferredFrameRateRange.preferred != Float(motionFPS) {
             let rate = Float(motionFPS)
             link.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
         }
-        let renderFPS = pet.preferredRenderFPS(screenMaximum: screenMax)
         if pet.view.preferredFramesPerSecond != renderFPS {
             pet.view.preferredFramesPerSecond = renderFPS
         }
@@ -554,6 +553,7 @@ final class DeskPet: NSObject, NSApplicationDelegate {
             if unprompted { cancelRequest() }
             dismissBubble()
         } else { ignored = 0; scheduleGreeting() }
+        syncChatReminders()
     }
 
     @objc func performAction(_ sender: NSMenuItem) {

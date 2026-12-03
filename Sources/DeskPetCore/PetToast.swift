@@ -22,7 +22,7 @@ final class PetToast {
     private let surface = ToastSurfaceView()
     private let iconView = NSImageView()
     private let textLabel = NSTextField(wrappingLabelWithString: "")
-    private var dismissWorkItem: DispatchWorkItem?
+    private var dismissTask: Task<Void, Never>?
 
     private init() {
         let p = NSPanel(
@@ -71,7 +71,7 @@ final class PetToast {
     func show(_ message: String, symbol: String = "sparkles", isError: Bool = false, duration: TimeInterval = 2.8) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let panel else { return }
-        dismissWorkItem?.cancel()
+        dismissTask?.cancel()
 
         surface.isError = isError
         surface.needsDisplay = true
@@ -97,16 +97,17 @@ final class PetToast {
             .priority: (isError ? NSAccessibilityPriorityLevel.high : .medium).rawValue
         ])
 
-        let work = DispatchWorkItem { [weak self] in
+        dismissTask?.cancel()
+        dismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
             self?.dismiss()
         }
-        dismissWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     func dismiss() {
-        dismissWorkItem?.cancel()
-        dismissWorkItem = nil
+        dismissTask?.cancel()
+        dismissTask = nil
         guard let panel, panel.isVisible else { return }
         panel.deskPetFadeOut()
     }
