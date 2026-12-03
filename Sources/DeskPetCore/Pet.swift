@@ -110,6 +110,12 @@ final class Pet {
     let metalView: MetalPetView?
     var lastMetalDraw: (clip: ObjectIdentifier, sample: Int, transform: MetalPetView.Transform)?
     var skClearFrames = 0
+    /// Longest a newly started clip (or reaction) holds its clock while its first frame is decoded off-main.
+    static let firstFrameHoldLimit: TimeInterval = 0.75
+    /// Clip whose first Metal frame is still being decoded; its playback clock starts once that frame is on screen.
+    var firstFrameHold: (clip: ObjectIdentifier, since: TimeInterval)?
+    /// Set by `display` when the held clip had no frame ready during the current tick.
+    var firstFrameMissed = false
     /// Per-frame memo of `view.scene.children.count > 1` (see `sceneHasOverlay`).
     var overlayCheck: (at: TimeInterval, value: Bool)?
     /// Per-frame memo of the frame-rate snapshot shared by the motion and render decisions.
@@ -374,7 +380,7 @@ final class Pet {
                 self?.criticalThermalState = ProcessInfo.processInfo.thermalState == .critical
             }
         }
-        // Warm walk/wake caches lazily when walking or perching instead of pinning ~110 MB at launch while idle.
+        // Warm walk/wake caches (~35 MB of cropped frames) lazily when a walk or perch is planned, not at launch.
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false

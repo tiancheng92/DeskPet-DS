@@ -54,8 +54,13 @@ extension Pet {
             throwState.caughtEdge = nil
         }
         guard automatic || needsThrowSurface else { return }
-        if metalView == nil && !perchState.perchedPose && perchState.target == nil && !cornerFallback {
-            wakeClip.prewarm(samples: wakeClip.sample(forPose: 36)...wakeClip.sample(forPose: 54))
+        if !perchState.perchedPose && perchState.target == nil && !cornerFallback {
+            // A perch is being planned: warm the breathing poses off-main while the pet travels to the window.
+            if metalView == nil {
+                wakeClip.prewarm(samples: wakeClip.sample(forPose: 36)...wakeClip.sample(forPose: 54))
+            } else {
+                wakeClip.warmMetalCache()
+            }
         }
         let level = NSWindow.Level(rawValue: max(NSWindow.Level.floating.rawValue, windowLevel + 1))
         if panel.level != level { panel.level = level }

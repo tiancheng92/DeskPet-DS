@@ -4,6 +4,19 @@ import SpriteKit
 // Per-frame state machine that advances motion, travel and animation playback.
 extension Pet {
     func tick(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        firstFrameMissed = false
+        step(at: now)
+        // Metal clips decode off the main thread: until a new clip's first frame is on screen the previous frame
+        // stays up and the clip clock does not run, so no opening frames are skipped (replaces blocking first decodes).
+        guard firstFrameMissed, let hold = firstFrameHold, hold.clip == ObjectIdentifier(currentClip) else { return }
+        if now - hold.since < Self.firstFrameHoldLimit {
+            started = now
+        } else {
+            firstFrameHold = nil
+        }
+    }
+
+    private func step(at now: TimeInterval) {
         if case .miniGame(let pose) = mode {
             let clip: Clip
             let index: Int
@@ -76,11 +89,20 @@ extension Pet {
                 let index = min(elapsed, clip.sampleCount - 1)
                 if heldAt == nil { heldAt = now }
                 let decodeStart = ProcessInfo.processInfo.systemUptime
+                firstFrameMissed = false
                 display(clip, sample: index)
                 if !current.calibrated {
-                    let decodeEnd = ProcessInfo.processInfo.systemUptime
-                    let calibratedStart = (decodeEnd - decodeStart > 0.015) ? decodeEnd : current.started
-                    activeReaction = (current.action, current.clip, calibratedStart, true)
+                    if firstFrameMissed, let hold = firstFrameHold, hold.clip == ObjectIdentifier(clip),
+                       now - hold.since < Self.firstFrameHoldLimit {
+                        // Metal: the reaction clock starts once its first frame (decoded off-main) is on screen.
+                        activeReaction = (current.action, current.clip, now, false)
+                        firstFrameMissed = false
+                    } else {
+                        // SpriteKit decodes synchronously: discount a slow cold first decode from the reaction clock.
+                        let decodeEnd = ProcessInfo.processInfo.systemUptime
+                        let calibratedStart = (decodeEnd - decodeStart > 0.015) ? decodeEnd : current.started
+                        activeReaction = (current.action, current.clip, calibratedStart, true)
+                    }
                 }
                 lastFrame = -1
                 return

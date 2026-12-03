@@ -96,6 +96,12 @@ extension Pet {
         sprite.yScale = squash
     }
 
+    private func drawMetal(_ frame: MetalFrame, transform: MetalPetView.Transform, in metalView: MetalPetView) -> Bool {
+        var placed = transform
+        placed.canvasRect = frame.canvasRect
+        return metalView.draw(pixelBuffer: frame.buffer, transform: placed)
+    }
+
     /// Whether SpriteKit overlays (hearts, sparkles, blink rings) are on screen besides `sprite`.
     /// Bridging `scene.children` is memoized for the current display-link frame, so the renderer and the
     /// frame-rate policy share one lookup per frame.
@@ -131,16 +137,27 @@ extension Pet {
             )
             let clipID = ObjectIdentifier(clip)
             let needsDraw = lastMetalDraw?.clip != clipID || lastMetalDraw?.sample != index || lastMetalDraw?.transform != transform
-            if needsDraw, let pb = clip.metalPixelBuffer(sample: index) {
-                if metalView.draw(pixelBuffer: pb, transform: transform) {
-                    lastMetalDraw = (clipID, index, transform)
-                    displayedClip = clip
-                    displayedSample = index
-                    if metalView.isHidden { metalView.isHidden = false }
-                    if !sprite.isHidden {
-                        sprite.isHidden = true
-                        sprite.texture = nil
-                        skClearFrames = 2
+            if needsDraw {
+                if let frame = clip.metalFrame(sample: index) {
+                    if drawMetal(frame, transform: transform, in: metalView) {
+                        lastMetalDraw = (clipID, index, transform)
+                        displayedClip = clip
+                        displayedSample = index
+                        if firstFrameHold?.clip == clipID { firstFrameHold = nil }
+                        if metalView.isHidden { metalView.isHidden = false }
+                        if !sprite.isHidden {
+                            sprite.isHidden = true
+                            sprite.texture = nil
+                            skClearFrames = 2
+                        }
+                    }
+                } else {
+                    // The background decoder has not caught up: keep the last frame on screen instead of decoding
+                    // on the main thread, but still follow transform changes (squash, flips, blink fades).
+                    if firstFrameHold?.clip == clipID { firstFrameMissed = true }
+                    if let last = lastMetalDraw, last.clip == clipID, last.transform != transform, let frame = clip.lastMetalFrame,
+                       drawMetal(frame, transform: transform, in: metalView) {
+                        lastMetalDraw = (clipID, last.sample, transform)
                     }
                 }
             }
