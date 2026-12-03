@@ -94,6 +94,42 @@ private final class SnackCardView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel("投喂" + snack.title)
+        setAccessibilityHelp("亲密度 +1；也可以拖到大肥鱼身上")
+    }
+
+    // Keyboard & VoiceOver: Tab focuses a card (with Full Keyboard Access, like native buttons),
+    // Space / Return feeds, VoiceOver "press" feeds.
+    override var acceptsFirstResponder: Bool { NSApp.isFullKeyboardAccessEnabled }
+    override var canBecomeKeyView: Bool { NSApp.isFullKeyboardAccessEnabled }
+
+    override func becomeFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.becomeFirstResponder()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return super.resignFirstResponder()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           [49, 36, 76].contains(event.keyCode) { // Space, Return, keypad Enter
+            onQuickFeed?(snack)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onQuickFeed?(snack)
+        return true
+    }
+
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: DeskPetTheme.Radius.md, yRadius: DeskPetTheme.Radius.md).fill()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -125,11 +161,11 @@ private final class SnackCardView: NSView {
     }
 
     override func updateLayer() {
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = DeskPetTheme.Radius.md
         layer?.cornerCurve = .continuous
         layer?.borderWidth = hovered ? 1.8 : 1.5
-        layer?.borderColor = (hovered ? ChatPalette.ocean : ChatPalette.seam).cgColor
-        layer?.backgroundColor = (hovered ? ChatPalette.sky.withAlphaComponent(0.55) : ChatPalette.rice).cgColor
+        layer?.borderColor = (hovered ? ChatPalette.ocean : DeskPetTheme.Palette.border).cgColor
+        layer?.backgroundColor = (hovered ? DeskPetTheme.Palette.fillSubtle : ChatPalette.rice).cgColor
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -185,7 +221,7 @@ final class FeedingTrayPanel: NSPanel {
     private let ghost = DragGhostPanel()
     private let titleLabel = NSTextField(labelWithString: "点击或拖拽投喂大肥鱼")
     private let bondLabel = NSTextField(labelWithString: "")
-    private let bondTrack = ThemedLayerView { (ChatPalette.seam.withAlphaComponent(0.55), .clear, 2.5, 0) }
+    private let bondTrack = ThemedLayerView { (DeskPetTheme.Palette.borderSubtle, .clear, 2.5, 0) }
     private let bondFill = ThemedLayerView { (ChatPalette.ocean, .clear, 2.5, 0) }
     private var bondFillWidth: NSLayoutConstraint?
 
@@ -205,18 +241,15 @@ final class FeedingTrayPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let root = ThemedLayerView {
-            (ChatPalette.balloonPaper, ChatPalette.ink, 16, 1.5)
+            (ChatPalette.balloonPaper, ChatPalette.ink, DeskPetTheme.Radius.lg, 1.5)
         }
 
-        titleLabel.font = NSFontManager.shared.convert(.speechBubbleText, toSize: 15)
+        titleLabel.font = DeskPetTheme.Font.sectionTitle
         titleLabel.textColor = ChatPalette.ink
-        bondLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        bondLabel.font = DeskPetTheme.Font.caption
         bondLabel.textColor = .secondaryLabelColor
 
-        let close = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "关闭投喂托盘")!,
-                             target: self, action: #selector(dismissTray))
-        close.isBordered = false
-        close.contentTintColor = .secondaryLabelColor
+        let close = PetCloseButton(style: .surface, label: "关闭投喂托盘", target: self, action: #selector(dismissTray))
         close.toolTip = "关闭投喂托盘（Esc）"
 
         let header = NSStackView(views: [titleLabel, NSView(), bondLabel, close])
@@ -279,6 +312,7 @@ final class FeedingTrayPanel: NSPanel {
             bondTrack.widthAnchor.constraint(equalTo: row.widthAnchor)
         ])
         contentView = root
+        autorecalculatesKeyViewLoop = true
     }
 
     func update(affection: AffectionState) {
@@ -305,27 +339,15 @@ final class FeedingTrayPanel: NSPanel {
         }
         let size = frame.size
         let origin = bounded(CGPoint(x: desktop.maxX - size.width - 18, y: desktop.minY + 18), size: size, area: desktop)
-        let wasVisible = isVisible
         setFrameOrigin(origin)
-        if !wasVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            alphaValue = 0
-            orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                animator().alphaValue = 1
-            }
-        } else {
-            alphaValue = 1
-            orderFrontRegardless()
-        }
+        deskPetFadeIn()
         return CGRect(origin: origin, size: size)
     }
 
     @objc func dismissTray() {
         ghost.orderOut(nil)
         onDragCancel?()
-        orderOut(nil)
+        deskPetFadeOut()
     }
 
     override func sendEvent(_ event: NSEvent) {
