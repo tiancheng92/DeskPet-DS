@@ -102,8 +102,8 @@ struct BiliScrollSettingsPane: View {
                                 .resizable()
                                 .frame(width: 118, height: 118)
                                 .padding(6)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: ChatPalette.seam), lineWidth: 1))
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm))
+                                .overlay(RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm).stroke(Color(nsColor: ChatPalette.seam), lineWidth: 1))
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text(manager.qrStatusText)
@@ -115,7 +115,7 @@ struct BiliScrollSettingsPane: View {
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm))
                 }
 
                 if !manager.progressText.isEmpty || !manager.logLines.isEmpty {
@@ -141,7 +141,7 @@ struct BiliScrollSettingsPane: View {
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm))
                 }
             }
         }
@@ -182,6 +182,7 @@ struct BiliScrollSettingsPane: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("删除 \(slot.formatted)")
+                                .accessibilityLabel("删除定时 \(slot.formatted)")
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -299,8 +300,8 @@ struct BiliScrollSettingsPane: View {
                         .frame(height: 52)
                         .scrollContentBackground(.hidden)
                         .padding(4)
-                        .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(nsColor: ChatPalette.seam).opacity(0.7), lineWidth: 1))
+                        .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.xs))
+                        .overlay(RoundedRectangle(cornerRadius: DeskPetTheme.Radius.xs).stroke(Color(nsColor: ChatPalette.seam).opacity(0.7), lineWidth: 1))
                 }
             }
         }

@@ -512,6 +512,7 @@ private struct BiliVideoCard: View {
                 }
                 .buttonStyle(.borderless)
                 .help("从本地记录中删除此视频")
+                .accessibilityLabel("删除「\(video.title)」")
             }
         }
         .padding(10)

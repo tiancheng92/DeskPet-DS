@@ -9,21 +9,13 @@ struct ExtensionsSettingsPane: View {
         let isMCP = library.tab == 2
         let isEmpty = isMCP ? library.config.servers.isEmpty : library.config.folders.isEmpty
         return VStack(alignment: .leading, spacing: 10) {
-            Group {
+            DeskPetSettingsCard(contentPadding: 0) {
                 if isEmpty {
-                    VStack(spacing: 8) {
-                        Spacer()
-                        Image(systemName: isMCP ? "network" : "folder.badge.gearshape")
-                            .font(.system(size: 28))
-                            .foregroundStyle(Color(nsColor: ChatPalette.ink).opacity(0.6))
-                        Text(isMCP ? "还没有配置远程 MCP 服务" : "还没有添加本地技能目录")
-                            .font(.subheadline.weight(.medium))
-                        Text(isMCP ? "点击下方「添加…」填入 Streamable HTTP 服务地址即可接入外部工具。" : "点击下方「添加…」选择包含 SKILL.md 的本地技能文件夹。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    DeskPetEmptyState(
+                        symbol: isMCP ? "network" : "folder.badge.gearshape",
+                        title: isMCP ? "还没有配置远程 MCP 服务" : "还没有添加本地技能目录",
+                        message: isMCP ? "点击下方「添加…」填入 Streamable HTTP 服务地址即可接入外部工具。" : "点击下方「添加…」选择包含 SKILL.md 的本地技能文件夹。"
+                    )
                 } else {
                     List(selection: $library.selected) {
                         if isMCP {
@@ -47,12 +39,7 @@ struct ExtensionsSettingsPane: View {
                     .scrollContentBackground(.hidden)
                 }
             }
-            .background(Color(nsColor: ChatPalette.rice), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.85), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+            .frame(maxHeight: .infinity)
 
             if isMCP && library.isEditingServer {
                 VStack(alignment: .leading, spacing: 8) {
@@ -80,9 +67,9 @@ struct ExtensionsSettingsPane: View {
                     .controlSize(.small)
                 }
                 .padding(10)
-                .background(Color(nsColor: ChatPalette.codePaper).opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color(nsColor: ChatPalette.codePaper).opacity(0.65), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous)
                         .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.8), lineWidth: 1)
                         .allowsHitTesting(false)
                 }
@@ -115,6 +102,7 @@ struct ExtensionsSettingsPane: View {
             VStack(alignment: .leading) { Text(title); Text(detail).foregroundStyle(.secondary).lineLimit(1) }
             Spacer()
             Toggle("启用", isOn: Binding(get: { enabled }, set: { _ in toggle() })).toggleStyle(.switch).controlSize(.small)
+                .accessibilityLabel("启用「\(title)」")
         }.padding(.vertical, 3)
     }
 

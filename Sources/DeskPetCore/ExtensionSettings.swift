@@ -10,6 +10,7 @@ struct ExtensionSettings: View {
     private static let navItems: [DeskPetNavItem] = [
         DeskPetNavItem(id: 0, title: "常规与陪伴", subtitle: "外观尺寸、亲密度、日常联动与打卡提醒", symbol: "sparkles"),
         DeskPetNavItem(id: 1, title: "快捷键与伴侣", subtitle: "全局快捷键、应用趴窗陪伴与本地 Hook 通知", symbol: "command"),
+        DeskPetNavItem(id: 6, title: "聊天与提醒", subtitle: "陪看画中画、字幕总结、日程气泡、主动搭话与聊天字号", symbol: "bubble.left.and.text.bubble.right"),
         DeskPetNavItem(id: 5, title: "刷 B 站", subtitle: "原生扫码、选片偏好、多时间定时与视频墙", symbol: "play.tv"),
         DeskPetNavItem(id: 4, title: "长期记忆", subtitle: "大肥鱼会记住并主动参考的个性化事实", symbol: "brain.head.profile"),
         DeskPetNavItem(id: 2, title: "远程 MCP", subtitle: "连接 Streamable HTTP 工具服务", symbol: "network"),
@@ -76,12 +77,13 @@ struct ExtensionSettings: View {
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: ChatPalette.rice).opacity(0.9), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .background(Color(nsColor: ChatPalette.rice).opacity(0.9), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.md, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.8), lineWidth: 1)
+                RoundedRectangle(cornerRadius: DeskPetTheme.Radius.md, style: .continuous)
+                    .strokeBorder(Color(nsColor: DeskPetTheme.Palette.border), lineWidth: 1)
                     .allowsHitTesting(false)
             }
+            .accessibilityElement(children: .combine)
             .padding(.bottom, 6)
 
             ForEach(Self.navItems) { item in
@@ -112,6 +114,7 @@ struct ExtensionSettings: View {
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color(nsColor: ChatPalette.ink) : .secondary)
                     .frame(width: 18)
+                    .accessibilityHidden(true)
                 Text(item.title)
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color(nsColor: ChatPalette.ink) : .primary)
@@ -121,6 +124,7 @@ struct ExtensionSettings: View {
                     Circle()
                         .fill(Color.orange)
                         .frame(width: 7, height: 7)
+                        .accessibilityLabel("正在刷")
                 } else if let badgeText {
                     Text(badgeText)
                         .font(.caption2.monospacedDigit())
@@ -138,18 +142,20 @@ struct ExtensionSettings: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 selected ? Color(nsColor: ChatPalette.sky).opacity(0.85) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous)
             )
             .overlay {
                 if selected {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous)
                         .strokeBorder(Color(nsColor: ChatPalette.ink).opacity(0.22), lineWidth: 1)
                         .allowsHitTesting(false)
                 }
             }
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityHint(item.subtitle)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func sidebarBadge(for tabID: Int) -> String? {
@@ -164,6 +170,8 @@ struct ExtensionSettings: View {
             return library.memories.isEmpty ? nil : "\(library.memories.count)"
         case 5:
             return library.biliScroll.isLoggedIn ? "已连" : nil
+        case 6:
+            return library.greetingsPaused ? "静音" : nil
         default:
             return nil
         }
@@ -190,14 +198,17 @@ struct ExtensionSettings: View {
             ? library.biliScroll.feedbackText
             : library.feedback
         let statusMessage = activeFeedback.isEmpty ? defaultHint : activeFeedback
+        let statusSymbol = activeFeedback.isEmpty ? "info.circle"
+            : (activeFeedback.hasPrefix("保存失败") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
 
         return VStack(alignment: .leading, spacing: 12) {
             // Section Title Banner
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(nav.title)
-                        .font(Font(NSFontManager.shared.convert(.speechBubbleText, toSize: 20)))
+                        .font(Font(DeskPetTheme.Font.title(20)))
                         .foregroundStyle(Color(nsColor: ChatPalette.ink))
+                        .accessibilityAddTraits(.isHeader)
                     Text(nav.subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -211,6 +222,7 @@ struct ExtensionSettings: View {
                 case 0: GeneralSettingsPane(library: library)
                 case 1: ShortcutsSettingsPane(library: library)
                 case 4: MemorySettingsPane(library: library)
+                case 6: ChatReminderSettingsPane(library: library)
                 case 5:
                     BiliScrollSettingsPane(
                         manager: library.biliScroll,
@@ -226,9 +238,10 @@ struct ExtensionSettings: View {
 
             // Bottom Unified Status Pill
             HStack(spacing: 7) {
-                Image(systemName: activeFeedback.isEmpty ? "info.circle" : "checkmark.circle.fill")
+                Image(systemName: statusSymbol)
                     .font(.caption)
                     .foregroundStyle(Color(nsColor: ChatPalette.ink))
+                    .accessibilityHidden(true)
                 Text(statusMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -238,14 +251,14 @@ struct ExtensionSettings: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.75), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.6), lineWidth: 1)
+                RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous)
+                    .strokeBorder(Color(nsColor: DeskPetTheme.Palette.borderSubtle), lineWidth: 1)
                     .allowsHitTesting(false)
             }
         }
-        .padding(16)
+        .padding(DeskPetTheme.Spacing.lg)
     }
 
     private var defaultHint: String {
@@ -255,6 +268,7 @@ struct ExtensionSettings: View {
         case 2: return "添加 Streamable HTTP 服务后，可在聊天框右下角「扩展」中选择（远程携带令牌须使用 HTTPS）。"
         case 3: return "选择包含多个技能的目录，或直接选择含 SKILL.md 的技能目录。"
         case 5: return "纯原生 Swift 刷 B 站：支持聊天口述刷站、多时间点定时与跨源永久去重，对外私信/评论按需开启。"
+        case 6: return "这些开关和菜单栏「更多开关」保持同步，在任一处修改都会立即生效。"
         default: return "共 \(library.memories.count)/\(ChatStore.maxMemories) 条长期记忆；聊天中可用 /记住、/忘掉、/记忆 快速管理。"
         }
     }

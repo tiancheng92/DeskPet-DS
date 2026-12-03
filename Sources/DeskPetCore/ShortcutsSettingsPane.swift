@@ -81,7 +81,7 @@ struct ShortcutsSettingsPane: View {
                             }
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm))
                         } else {
                             VStack(alignment: .leading, spacing: 6) {
                                 ForEach(apps) { app in
@@ -110,10 +110,11 @@ struct ShortcutsSettingsPane: View {
                                         }
                                         .buttonStyle(.borderless)
                                         .help("移除 \(app.name)")
+                                        .accessibilityLabel("移除 \(app.name)")
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
-                                    .background(Color(nsColor: ChatPalette.codePaper).opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
+                                    .background(Color(nsColor: ChatPalette.codePaper).opacity(0.5), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.xs))
                                 }
                             }
                         }
@@ -130,7 +131,7 @@ struct ShortcutsSettingsPane: View {
                             .foregroundStyle(Color(nsColor: ChatPalette.ink))
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.7), in: RoundedRectangle(cornerRadius: 7))
+                            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.7), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.xs))
                             .textSelection(.enabled)
                         Text("可用 event：success / fail / attention / code / token")
                             .font(.caption2)

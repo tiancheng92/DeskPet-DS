@@ -185,7 +185,7 @@ struct GeneralSettingsPane: View {
                             }
                             .controlSize(.small)
                             .padding(8)
-                            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                            .background(Color(nsColor: ChatPalette.codePaper).opacity(0.6), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm))
                         }
                     }
                 }

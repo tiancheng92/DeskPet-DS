@@ -3,20 +3,26 @@ import SwiftUI
 
 // MARK: - Unified DeskPet Settings Design Components
 
+/// The rice-paper card every settings section sits in. Pass `contentPadding: 0` for edge-to-edge
+/// content such as a `List`.
 struct DeskPetSettingsCard<Content: View>: View {
     let title: String?
     let symbol: String?
     let badge: String?
+    let contentPadding: CGFloat
     let content: Content
 
-    init(title: String? = nil, symbol: String? = nil, badge: String? = nil, @ViewBuilder content: () -> Content) {
+    init(title: String? = nil, symbol: String? = nil, badge: String? = nil, contentPadding: CGFloat = 14,
+         @ViewBuilder content: () -> Content) {
         self.title = title
         self.symbol = symbol
         self.badge = badge
+        self.contentPadding = contentPadding
         self.content = content()
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DeskPetTheme.Radius.md, style: .continuous)
         VStack(alignment: .leading, spacing: 10) {
             if let title {
                 HStack(spacing: 6) {
@@ -24,10 +30,12 @@ struct DeskPetSettingsCard<Content: View>: View {
                         Image(systemName: symbol)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(Color(nsColor: ChatPalette.ink))
+                            .accessibilityHidden(true)
                     }
                     Text(title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Color(nsColor: ChatPalette.ink))
+                        .accessibilityAddTraits(.isHeader)
                     Spacer()
                     if let badge, !badge.isEmpty {
                         Text(badge)
@@ -41,14 +49,41 @@ struct DeskPetSettingsCard<Content: View>: View {
             }
             content
         }
-        .padding(14)
+        .padding(contentPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: ChatPalette.rice), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .background(Color(nsColor: ChatPalette.rice), in: shape)
         .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.85), lineWidth: 1)
+            shape
+                .strokeBorder(Color(nsColor: DeskPetTheme.Palette.border), lineWidth: 1)
                 .allowsHitTesting(false)
         }
+    }
+}
+
+/// Placeholder shown inside an empty list card.
+struct DeskPetEmptyState: View {
+    let symbol: String
+    let title: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Spacer()
+            Image(systemName: symbol)
+                .font(.system(size: 28))
+                .foregroundStyle(Color(nsColor: ChatPalette.ink).opacity(0.6))
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.subheadline.weight(.medium))
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Spacer()
+        }
+        .padding(.horizontal, DeskPetTheme.Spacing.lg)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }
 

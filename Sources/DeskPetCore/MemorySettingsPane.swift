@@ -7,21 +7,13 @@ struct MemorySettingsPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Group {
+            DeskPetSettingsCard(contentPadding: 0) {
                 if library.memories.isEmpty {
-                    VStack(spacing: 8) {
-                        Spacer()
-                        Image(systemName: "brain.head.profile")
-                            .font(.system(size: 28))
-                            .foregroundStyle(Color(nsColor: ChatPalette.ink).opacity(0.6))
-                        Text("还没有保存长期记忆")
-                            .font(.subheadline.weight(.medium))
-                        Text("点击下方「添加记忆…」，或在聊天里发送「/记住 内容」让大肥鱼记住你的偏好。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    DeskPetEmptyState(
+                        symbol: "brain.head.profile",
+                        title: "还没有保存长期记忆",
+                        message: "点击下方「添加记忆…」，或在聊天里发送「/记住 内容」让大肥鱼记住你的偏好。"
+                    )
                 } else {
                     List(selection: $library.selectedMemory) {
                         ForEach(library.memories, id: \.self) { fact in
@@ -29,6 +21,7 @@ struct MemorySettingsPane: View {
                                 Image(systemName: "sparkle")
                                     .font(.caption2)
                                     .foregroundStyle(Color(nsColor: ChatPalette.ink))
+                                    .accessibilityHidden(true)
                                 Text(fact)
                                     .padding(.vertical, 3)
                             }
@@ -37,12 +30,6 @@ struct MemorySettingsPane: View {
                     }
                     .scrollContentBackground(.hidden)
                 }
-            }
-            .background(Color(nsColor: ChatPalette.rice), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.85), lineWidth: 1)
-                    .allowsHitTesting(false)
             }
 
             if library.isAddingMemory {
@@ -60,7 +47,7 @@ struct MemorySettingsPane: View {
                 }
                 .controlSize(.small)
                 .padding(8)
-                .background(Color(nsColor: ChatPalette.codePaper).opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color(nsColor: ChatPalette.codePaper).opacity(0.65), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous))
             }
 
             HStack(spacing: 8) {
