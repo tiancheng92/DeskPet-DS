@@ -8,6 +8,8 @@ enum DeepSeekConfig {
     static let ttsVoice = "stella"
     static let chatTimeout: TimeInterval = 45
     static let ttsTimeout: TimeInterval = 60
+    static let balanceTimeout: TimeInterval = 15
+    static let searchTimeout: TimeInterval = 30
 
     static var chatCompletionsURL: URL { baseURL.appendingPathComponent("chat/completions") }
     static var balanceURL: URL { baseURL.appendingPathComponent("user/balance") }
@@ -412,15 +414,16 @@ enum DeepSeek {
             let voice_id: String
             let format: String
         }
-        var request = URLRequest(url: DeepSeekConfig.ttsURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = DeepSeekConfig.ttsTimeout
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(TTSPayload(text: text, voice_id: DeepSeekConfig.ttsVoice, format: "wav"))
+        let request = try URLRequest.json(url: DeepSeekConfig.ttsURL, bearer: key,
+                                          payload: TTSPayload(text: text, voice_id: DeepSeekConfig.ttsVoice, format: "wav"),
+                                          timeout: DeepSeekConfig.ttsTimeout)
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return try checkSpeechResponse(status: (response as? HTTPURLResponse)?.statusCode ?? 0, data: data)
+    }
+
+    /// Maps a TTS HTTP status to the WAV payload or a user-facing error.
+    static func checkSpeechResponse(status: Int, data: Data) throws -> Data {
         switch status {
         case 200:
             guard data.starts(with: Data("RIFF".utf8)), data.dropFirst(8).starts(with: Data("WAVE".utf8)) else {
@@ -567,11 +570,6 @@ enum DeepSeek {
 
     static func makeChatRequest(key: String, messages: [WireChatMessage], tools: [WireToolDefinition],
                                 plainText: Bool, requireTool: Bool, maxTokens: Int? = nil, stream: Bool) throws -> URLRequest {
-        var request = URLRequest(url: DeepSeekConfig.chatCompletionsURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = DeepSeekConfig.chatTimeout
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body = ChatCompletionRequestBody(
             model: DeepSeekConfig.model,
             messages: messages,
@@ -582,8 +580,8 @@ enum DeepSeek {
             stream: stream ? true : nil,
             stream_options: stream ? .init() : nil
         )
-        request.httpBody = try JSONEncoder().encode(body)
-        return request
+        return try URLRequest.json(url: DeepSeekConfig.chatCompletionsURL, bearer: key, payload: body,
+                                   timeout: DeepSeekConfig.chatTimeout)
     }
 
     static func send(key: String, messages: [WireChatMessage], tools: [WireToolDefinition], plainText: Bool = false,
