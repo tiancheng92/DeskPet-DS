@@ -206,6 +206,9 @@ final class BiliWallState: ObservableObject {
 // MARK: - Native Card Wall View
 
 struct BiliScrollWallView: View {
+    /// Two 228pt card columns plus the filter bar fit at this size.
+    static let minimumWindowSize = NSSize(width: 600, height: 460)
+
     @ObservedObject var manager: BiliScrollManager
     @ObservedObject var wallState: BiliWallState
 

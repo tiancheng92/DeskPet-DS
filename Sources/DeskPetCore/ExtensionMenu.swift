@@ -129,11 +129,11 @@ extension DeskPet {
                     title: "桌宠设置",
                     heading: "蓝色大肥鱼",
                     size: NSSize(width: 780, height: 600),
+                    minSize: ExtensionSettings.minimumWindowSize,
                     content: ExtensionSettings(library: library)
                 )
             }
-            NSApp.activate(ignoringOtherApps: true)
-            settingsPanel?.makeKeyAndOrderFront(nil)
+            (settingsPanel as? PetInfoPanel)?.present()
         } catch { PetToast.shared.show(error.localizedDescription, isError: true) }
     }
 
@@ -156,6 +156,7 @@ extension DeskPet {
                     title: "刷过的 B 站视频墙",
                     heading: "大肥鱼刷 B 站",
                     size: NSSize(width: 820, height: 620),
+                    minSize: BiliScrollWallView.minimumWindowSize,
                     content: BiliScrollWallView(
                         manager: library.biliScroll,
                         wallState: biliWallState,
@@ -174,8 +175,7 @@ extension DeskPet {
                 biliWallPanel = panel
             }
             cancelBiliCoverTrim()
-            NSApp.activate(ignoringOtherApps: true)
-            biliWallPanel?.makeKeyAndOrderFront(nil)
+            (biliWallPanel as? PetInfoPanel)?.present()
         } catch { PetToast.shared.show(error.localizedDescription, isError: true) }
     }
 

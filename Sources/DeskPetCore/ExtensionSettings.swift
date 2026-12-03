@@ -361,6 +361,9 @@ private struct HotKeyRecorderButton: View {
 }
 
 struct ExtensionSettings: View {
+    /// The 174pt sidebar plus the 196pt pickers inside a padded card need at least this much room.
+    static let minimumWindowSize = NSSize(width: 680, height: 460)
+
     @ObservedObject var library: ExtensionLibrary
 
     private static let navItems: [DeskPetNavItem] = [
