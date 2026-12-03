@@ -1,6 +1,11 @@
 import AppKit
 
 extension DeskPet {
+    /// Hook: when true, clicking any video-summary / notice bubble opens chat with its full text instead of
+    /// only dismissing it. Off by default (the self-test expects a click to just dismiss short summaries);
+    /// truncated summaries always open chat so the full text stays reachable.
+    static var videoSummaryClickOpensChat = false
+
     func configureBubble() {
         bubble.isOpaque = false
         bubble.backgroundColor = .clear
@@ -33,8 +38,20 @@ extension DeskPet {
 
     @objc func dismissBubble() {
         gameBubbleVisible = false
-        bubble.orderOut(nil)
+        bubble.deskPetOrderOutFading()
         bubbleDeadline = .distantFuture
+    }
+
+    /// Click on a video-summary / notice bubble: dismiss it, or open chat with the full text when the bubble
+    /// had to truncate it (or `videoSummaryClickOpensChat` is on).
+    @objc func summaryBubbleClicked() {
+        let text = bubbleButton.title
+        guard bubbleButton.isTruncated || Self.videoSummaryClickOpensChat else {
+            dismissBubble()
+            return
+        }
+        showChat()
+        chat.revealReply(text)
     }
 
     func showBubble(_ text: String, kind: BubbleKind) {
@@ -42,21 +59,24 @@ extension DeskPet {
         gameBubbleVisible = kind == .game
         if pet.peeking { return }
         if !gameBubbleVisible { pet.settleInPlace() }
-        let wasVisible = bubble.isVisible
         bubbleButton.show(text, in: bubble, near: gameBubbleVisible ? pet.characterFrame : pet.panel.frame, desktop: screen.visibleFrame)
-        bubbleButton.action = kind == .videoSummary || gameBubbleVisible ? #selector(dismissBubble) : #selector(showChat)
-        bubbleButton.setAccessibilityHelp(gameBubbleVisible ? "收起游戏气泡" : kind == .videoSummary ? "收起视频总结" : "打开聊天，查看完整消息")
-        if !testing && !wasVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            bubble.alphaValue = 0
-            bubble.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                bubble.animator().alphaValue = 1
-            }
+        let opensChat = bubbleButton.isTruncated || Self.videoSummaryClickOpensChat
+        if gameBubbleVisible {
+            bubbleButton.action = #selector(dismissBubble)
+            bubbleButton.setAccessibilityHelp("收起游戏气泡")
+        } else if kind == .videoSummary {
+            bubbleButton.action = #selector(summaryBubbleClicked)
+            bubbleButton.setAccessibilityHelp(opensChat ? "打开聊天，查看完整内容" : "收起视频总结")
         } else {
+            bubbleButton.action = #selector(showChat)
+            bubbleButton.setAccessibilityHelp("打开聊天，查看完整消息")
+        }
+        bubble.deskPetDropFadeGhost()
+        if testing {
             bubble.alphaValue = 1
             bubble.orderFrontRegardless()
+        } else {
+            bubble.deskPetFadeIn()
         }
         bubbleDeadline = Date().addingTimeInterval(gameBubbleVisible ? 2.3 : 60)
         if kind == .greeting { ignored += 1 }
@@ -130,7 +150,7 @@ extension DeskPet {
 
     @objc func refreshAgendaBubbles() {
         guard agendaItem?.state == .on, !pet.peeking, !pet.systemResting, let screen = pet.panel.screen ?? NSScreen.screens.first else {
-            agendaBubbles.orderOut(nil)
+            agendaBubbles.deskPetOrderOutFading()
             return
         }
         agendaBubbles.show(agendaInbox.pending, near: pet.characterFrame, desktop: screen.visibleFrame,
@@ -183,7 +203,7 @@ extension DeskPet {
             if unprompted { cancelRequest() }
             pendingPerchBubble = nil
             dismissBubble()
-            agendaBubbles.orderOut(nil)
+            agendaBubbles.deskPetOrderOutFading()
             pet.beginSystemRest(immediate: immediate)
         } else if systemRestReasons.remove(reason) != nil && systemRestReasons.isEmpty {
             if !testing && reason != Self.screenLocked && screenIsLocked {
