@@ -1,20 +1,10 @@
 import AppKit
 import CoreGraphics
 
-
-// MARK: - Color Helpers
-
-extension NSColor {
-    convenience init(hex: UInt32, alpha: CGFloat = 1.0) {
-        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
-        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
-        let b = CGFloat(hex & 0xFF) / 255.0
-        self.init(srgbRed: r, green: g, blue: b, alpha: alpha)
-    }
-}
-
-
 // MARK: - Native AppKit Mini-Game View
+
+private typealias HUD = MiniGamePalette.HUD
+private typealias Sprite = MiniGamePalette.Sprite
 
 @MainActor
 final class MiniGameView: NSView {
@@ -129,50 +119,6 @@ final class MiniGameView: NSView {
 
     func gameFont(size: CGFloat) -> NSFont {
         NSFontManager.shared.convert(.speechBubbleText, toSize: size)
-    }
-
-    var isDark: Bool {
-        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-    }
-
-    struct Palette {
-        let rim: NSColor
-        let pillBg: NSColor
-        let pillText: NSColor
-        let pillBorder: NSColor
-        let pillShadow: NSColor
-        let toolsBg: NSColor
-        let hoverBg: NSColor
-        let resumeBg: NSColor
-        let resumeBorder: NSColor
-    }
-
-    var palette: Palette {
-        if isDark {
-            return Palette(
-                rim: NSColor(hex: 0x98bbe4),
-                pillBg: NSColor(hex: 0x1c2d42),
-                pillText: NSColor(hex: 0xfff7e8),
-                pillBorder: NSColor(hex: 0xa8ccfa),
-                pillShadow: NSColor(hex: 0x344e70),
-                toolsBg: NSColor(hex: 0x1c2d42),
-                hoverBg: NSColor(hex: 0x304b6b),
-                resumeBg: NSColor(hex: 0x304b6b),
-                resumeBorder: NSColor(hex: 0xa8ccfa)
-            )
-        } else {
-            return Palette(
-                rim: NSColor(hex: 0x98bbe4),
-                pillBg: NSColor(hex: 0xfff7e4),
-                pillText: NSColor(hex: 0x354978),
-                pillBorder: NSColor(hex: 0x354978),
-                pillShadow: NSColor(hex: 0x91aad0),
-                toolsBg: NSColor(hex: 0xf0f5ff),
-                hoverBg: NSColor(hex: 0xdde8fb),
-                resumeBg: NSColor(hex: 0xd7e6fa),
-                resumeBorder: NSColor(hex: 0x354978)
-            )
-        }
     }
 
     struct HeaderLayout {
@@ -313,28 +259,34 @@ final class MiniGameView: NSView {
 
     // MARK: - Main Draw
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let owner, let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
-        let pal = palette
+        // Board and HUD colors are light/dark pairs; resolve them against this view's appearance.
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            switch owner.mode {
+            case .shore:
+                drawShore(ctx: ctx, owner: owner)
+            case .snake:
+                drawSnake(ctx: ctx, owner: owner)
+            case .tic:
+                drawTic(ctx: ctx, owner: owner)
+            case .reversi:
+                drawReversi(ctx: ctx, owner: owner)
+            case .gomoku:
+                drawGomoku(ctx: ctx, owner: owner)
+            }
 
-        switch owner.mode {
-        case .shore:
-            drawShore(ctx: ctx, owner: owner)
-        case .snake:
-            drawSnake(ctx: ctx, owner: owner)
-        case .tic:
-            drawTic(ctx: ctx, owner: owner)
-        case .reversi:
-            drawReversi(ctx: ctx, owner: owner)
-        case .gomoku:
-            drawGomoku(ctx: ctx, owner: owner)
-        }
-
-        drawHeader(ctx: ctx, owner: owner, pal: pal)
-        drawFooter(ctx: ctx, owner: owner, pal: pal)
-        if owner.showsOverlay {
-            drawOverlay(ctx: ctx, owner: owner, pal: pal)
+            drawHeader(ctx: ctx, owner: owner)
+            drawFooter(ctx: ctx, owner: owner)
+            if owner.showsOverlay {
+                drawOverlay(ctx: ctx, owner: owner)
+            }
         }
     }
 
@@ -372,36 +324,36 @@ final class MiniGameView: NSView {
         (string as NSString).draw(in: CGRect(x: rect.minX, y: y, width: rect.width, height: sz.height + 2), withAttributes: attrs)
     }
 
-    func drawToolButton(ctx: CGContext, title: String, target: GameHitTarget, rect: CGRect, font: NSFont, pal: Palette, disabled: Bool = false) {
+    func drawToolButton(ctx: CGContext, title: String, target: GameHitTarget, rect: CGRect, font: NSFont, disabled: Bool = false) {
         if !disabled && hovered == target {
             let p = CGPath(roundedRect: rect, cornerWidth: 7, cornerHeight: 7, transform: nil)
-            ctx.setFillColor(pal.hoverBg.cgColor)
+            ctx.setFillColor(HUD.hover.cgColor)
             ctx.addPath(p)
             ctx.fillPath()
         }
-        let color = disabled ? pal.pillText.withAlphaComponent(0.42) : pal.pillText
+        let color = disabled ? HUD.text.withAlphaComponent(0.42) : HUD.text
         drawCenteredText(title, in: rect, font: font, color: color)
     }
 
-    func drawHeader(ctx: CGContext, owner: MiniGames, pal: Palette) {
+    func drawHeader(ctx: CGContext, owner: MiniGames) {
         let layout = computeHeaderLayout(owner: owner)
-        drawPill(ctx: ctx, rect: layout.titleRect, radius: 12, fill: pal.pillBg, stroke: pal.pillBorder, shadow: pal.pillShadow)
-        drawCenteredText(owner.mode.title, in: layout.titleRect, font: gameFont(size: 16), color: pal.pillText)
+        drawPill(ctx: ctx, rect: layout.titleRect, radius: 12, fill: HUD.fill, stroke: HUD.border, shadow: HUD.shadow)
+        drawCenteredText(owner.mode.title, in: layout.titleRect, font: gameFont(size: 16), color: HUD.text)
 
-        drawPill(ctx: ctx, rect: layout.scoreRect, radius: 12, fill: pal.pillBg, stroke: pal.pillBorder, shadow: pal.pillShadow)
-        drawCenteredText(owner.scoreText, in: layout.scoreRect, font: gameFont(size: 13), color: pal.pillText)
+        drawPill(ctx: ctx, rect: layout.scoreRect, radius: 12, fill: HUD.fill, stroke: HUD.border, shadow: HUD.shadow)
+        drawCenteredText(owner.scoreText, in: layout.scoreRect, font: gameFont(size: 13), color: HUD.text)
 
-        drawPill(ctx: ctx, rect: layout.toolsRect, radius: 12, fill: pal.toolsBg, stroke: pal.pillBorder, shadow: pal.pillShadow)
+        drawPill(ctx: ctx, rect: layout.toolsRect, radius: 12, fill: HUD.toolsFill, stroke: HUD.border, shadow: HUD.shadow)
         let btnFont = gameFont(size: 14)
 
         if let pauseRect = layout.pauseRect {
-            drawToolButton(ctx: ctx, title: owner.paused ? "继续" : "暂停", target: .pause, rect: pauseRect, font: btnFont, pal: pal, disabled: owner.isActionGameEnded)
+            drawToolButton(ctx: ctx, title: owner.paused ? "继续" : "暂停", target: .pause, rect: pauseRect, font: btnFont, disabled: owner.isActionGameEnded)
         }
-        drawToolButton(ctx: ctx, title: "重开", target: .restart, rect: layout.restartRect, font: btnFont, pal: pal)
-        drawToolButton(ctx: ctx, title: "退出", target: .exit, rect: layout.exitRect, font: btnFont, pal: pal)
+        drawToolButton(ctx: ctx, title: "重开", target: .restart, rect: layout.restartRect, font: btnFont)
+        drawToolButton(ctx: ctx, title: "退出", target: .exit, rect: layout.exitRect, font: btnFont)
     }
 
-    func drawFooter(ctx: CGContext, owner: MiniGames, pal: Palette) {
+    func drawFooter(ctx: CGContext, owner: MiniGames) {
         let font = gameFont(size: 13)
         let maxW = max(120, footerRect.width - 24)
         let sz = textSize(owner.hintText, font: font)
@@ -413,31 +365,31 @@ final class MiniGameView: NSView {
             width: pillW,
             height: pillH
         )
-        drawPill(ctx: ctx, rect: rect, radius: 12, fill: pal.pillBg, stroke: pal.pillBorder, shadow: pal.pillShadow)
-        drawCenteredText(owner.hintText, in: rect.insetBy(dx: 8, dy: 0), font: font, color: pal.pillText)
+        drawPill(ctx: ctx, rect: rect, radius: 12, fill: HUD.fill, stroke: HUD.border, shadow: HUD.shadow)
+        drawCenteredText(owner.hintText, in: rect.insetBy(dx: 8, dy: 0), font: font, color: HUD.text)
     }
 
-    func drawOverlay(ctx: CGContext, owner: MiniGames, pal: Palette) {
+    func drawOverlay(ctx: CGContext, owner: MiniGames) {
         let layout = computeOverlayLayout(owner: owner)
-        drawPill(ctx: ctx, rect: layout.cardRect, radius: 15, fill: pal.pillBg, stroke: pal.pillBorder, shadow: pal.rim, lineWidth: 2, shadowY: 3)
-        drawCenteredText(owner.overlayResultText, in: layout.resultRect, font: gameFont(size: 19), color: pal.pillText)
+        drawPill(ctx: ctx, rect: layout.cardRect, radius: 15, fill: HUD.fill, stroke: HUD.border, shadow: HUD.cardShadow, lineWidth: 2, shadowY: 3)
+        drawCenteredText(owner.overlayResultText, in: layout.resultRect, font: gameFont(size: 19), color: HUD.text)
 
-        let btnFill = hovered == .resume ? pal.hoverBg : pal.resumeBg
+        let btnFill = hovered == .resume ? HUD.hover : HUD.resumeFill
         let path = CGPath(roundedRect: layout.resumeRect, cornerWidth: 7, cornerHeight: 7, transform: nil)
         ctx.setFillColor(btnFill.cgColor)
         ctx.addPath(path)
         ctx.fillPath()
-        ctx.setStrokeColor(pal.resumeBorder.cgColor)
+        ctx.setStrokeColor(HUD.border.cgColor)
         ctx.setLineWidth(1.2)
         ctx.addPath(path)
         ctx.strokePath()
-        drawCenteredText(owner.overlayResumeText, in: layout.resumeRect, font: gameFont(size: 15), color: pal.pillText)
+        drawCenteredText(owner.overlayResumeText, in: layout.resumeRect, font: gameFont(size: 15), color: HUD.text)
     }
 
     // MARK: - Primitive Drawing Helpers (Port of paint.js)
 
-    static let inkColor = NSColor(hex: 0x374e7d)
-    static let laceColor = NSColor(hex: 0xfff8e7)
+    static let inkColor = Sprite.outline
+    static let laceColor = Sprite.lace
 
     func fillRect(_ ctx: CGContext, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: NSColor) {
         ctx.setFillColor(color.cgColor)
@@ -479,17 +431,17 @@ final class MiniGameView: NSView {
         ctx.saveGState()
         ctx.translateBy(x: x, y: y)
         ctx.scaleBy(x: s, y: s)
-        fillShape(ctx, [(-11, -5), (-1, -2), (0, 3), (-9, 6)], NSColor(hex: 0x4e77b4))
-        fillShape(ctx, [(1, -2), (11, -5), (9, 6), (0, 3)], NSColor(hex: 0x7396cd))
-        fillOval(ctx, 0, 0, 2.8, 3.3, NSColor(hex: 0xcde4fa))
+        fillShape(ctx, [(-11, -5), (-1, -2), (0, 3), (-9, 6)], Sprite.ribbonLeft)
+        fillShape(ctx, [(1, -2), (11, -5), (9, 6), (0, 3)], Sprite.ribbonRight)
+        fillOval(ctx, 0, 0, 2.8, 3.3, Sprite.ribbonKnot)
         ctx.restoreGState()
     }
 
-    func drawRice(_ ctx: CGContext, _ x: CGFloat, _ y: CGFloat, _ s: CGFloat = 1, bowl: NSColor = NSColor(hex: 0xa8cef0)) {
+    func drawRice(_ ctx: CGContext, _ x: CGFloat, _ y: CGFloat, _ s: CGFloat = 1, bowl: NSColor = Sprite.riceBowl) {
         ctx.saveGState()
         ctx.translateBy(x: x, y: y)
         ctx.scaleBy(x: s, y: s)
-        roundBox(ctx, -4, 7, 8, 3, 1.3, fill: NSColor(hex: 0xaec6e8))
+        roundBox(ctx, -4, 7, 8, 3, 1.3, fill: Sprite.riceFoot)
         fillOval(ctx, 0, 2, 10.5, 6.8, Self.inkColor)
         fillOval(ctx, 0, 1.5, 9, 5.6, bowl)
         fillOval(ctx, 0, -1.4, 10.4, 4.6, Self.inkColor)
@@ -497,8 +449,8 @@ final class MiniGameView: NSView {
         fillOval(ctx, -3, -4, 4, 3.1, Self.laceColor)
         fillOval(ctx, 1, -5, 3.8, 3, Self.laceColor)
         fillOval(ctx, 4, -3.5, 3.8, 2.8, Self.laceColor)
-        fillOval(ctx, -3, -4, 1, 0.6, NSColor(hex: 0xe7cfa9))
-        fillOval(ctx, 3, -3.7, 1, 0.6, NSColor(hex: 0xe7cfa9))
+        fillOval(ctx, -3, -4, 1, 0.6, Sprite.riceGrainShade)
+        fillOval(ctx, 3, -3.7, 1, 0.6, Sprite.riceGrainShade)
         drawRibbon(ctx, 0, 3.8, 0.32)
         ctx.restoreGState()
     }
@@ -513,68 +465,17 @@ final class MiniGameView: NSView {
         }
         ctx.scaleBy(x: 1.28, y: 1.28)
         fillShape(ctx, [(-6, 1), (-14, -6), (-13, 0), (-15, 4), (-7, 4)], Self.inkColor)
-        fillShape(ctx, [(-6, 1), (-12, -3), (-11, 1), (-13, 2), (-7, 3)], NSColor(hex: 0x44d8cb))
+        fillShape(ctx, [(-6, 1), (-12, -3), (-11, 1), (-13, 2), (-7, 3)], Sprite.whaleTail)
         fillOval(ctx, 1, 1, 10, 7, Self.inkColor)
-        fillOval(ctx, 1, 0.5, 8.7, 5.9, NSColor(hex: 0x4ce2cf))
-        fillOval(ctx, 3, 3, 5.8, 2.6, NSColor(hex: 0xf0fff2))
+        fillOval(ctx, 1, 0.5, 8.7, 5.9, Sprite.whaleBody)
+        fillOval(ctx, 3, 3, 5.8, 2.6, Sprite.whaleBelly)
         fillOval(ctx, 6, -0.8, 1.3, 1.5, Self.inkColor)
         fillOval(ctx, 6.3, -1.2, 0.45, 0.5, .white)
-        fillOval(ctx, 6.8, 1.8, 1.7, 0.8, NSColor(hex: 0xe5b1bc))
-        fillOval(ctx, -1, 3, 3, 1.8, NSColor(hex: 0x198b8d))
+        fillOval(ctx, 6.8, 1.8, 1.7, 0.8, Sprite.whaleBlush)
+        fillOval(ctx, -1, 3, 3, 1.8, Sprite.whaleFin)
         for i in 0..<3 {
             fillOval(ctx, -4 + CGFloat(i) * 2.6, -5 - CGFloat(i % 2), 1.7, 1.8, Self.laceColor)
         }
         ctx.restoreGState()
-    }
-
-    func drawPlatform(_ ctx: CGContext, _ p: ShoreRun.Platform, opened: Bool) {
-        let x = CGFloat(p.x), y = CGFloat(p.y), w = CGFloat(p.width), h = CGFloat(p.height)
-        switch p.kind {
-        case .shore:
-            roundBox(ctx, x + 1, y + 1, w - 2, min(43, h), 8, fill: NSColor(hex: 0xa3bde3))
-            var i: CGFloat = 10
-            while i < w - 8 {
-                fillOval(ctx, x + i, y + 11, 10, 6, Self.inkColor)
-                fillOval(ctx, x + i, y + 9.5, 10, 6, Self.laceColor)
-                fillOval(ctx, x + i, y + 28, 1.5, 1.5, NSColor(hex: 0xdce8fa))
-                i += 22
-            }
-            roundBox(ctx, x + 1, y + 1, w - 2, 10, 4, fill: Self.laceColor)
-            var r: CGFloat = 39
-            while r < w - 12 {
-                drawRibbon(ctx, x + r, y + 23, 0.63)
-                r += 115
-            }
-        case .pipe:
-            roundBox(ctx, x + 4, y + 3, w - 8, h - 3, 5, fill: NSColor(hex: 0x92bedf))
-            fillRect(ctx, x + 8, y + 12, 3, h - 17, NSColor(hex: 0xcde4ef))
-            roundBox(ctx, x + 1, y + 1, w - 2, 9, 3, fill: NSColor(hex: 0xdceaf5))
-            drawRibbon(ctx, x + w / 2, y + h * 0.57, 0.7)
-        case .dock:
-            let floorY = CGFloat(ShoreRun.floor)
-            roundBox(ctx, x + 7, y + 4, 5, floorY - y - 4, 2, fill: NSColor(hex: 0xb4b9d7))
-            roundBox(ctx, x + w - 12, y + 4, 5, floorY - y - 4, 2, fill: NSColor(hex: 0xb4b9d7))
-            roundBox(ctx, x + 1, y + 1, w - 2, h - 2, 5, fill: NSColor(hex: 0xb6cfe8))
-            roundBox(ctx, x + 1, y + 1, w - 2, 7, 3, fill: Self.laceColor)
-            drawRibbon(ctx, x + w / 2, y + h / 2 + 2, 0.6)
-        case .rice, .brick:
-            let isClosedRice = p.kind == .rice && !opened
-            roundBox(ctx, x + 0.8, y + 0.8, w - 1.6, h - 1.6, 4, fill: isClosedRice ? NSColor(hex: 0xf8d899) : NSColor(hex: 0xd1c6e4))
-            if isClosedRice {
-                drawRice(ctx, x + w / 2, y + h / 2, 0.82)
-            } else {
-                roundBox(ctx, x + 3, y + 3, w - 6, 5, 2, fill: Self.laceColor, stroke: nil)
-                drawRibbon(ctx, x + w / 2, y + h / 2 + 2, 0.56)
-            }
-        }
-    }
-
-    func drawBanner(_ ctx: CGContext, _ x: CGFloat, _ y: CGFloat, _ color: NSColor) {
-        let floorY = CGFloat(ShoreRun.floor)
-        roundBox(ctx, x, y, 3, floorY - y, 1.4, fill: NSColor(hex: 0xc7d4ec))
-        fillOval(ctx, x + 1.5, y, 3.5, 3.5, Self.laceColor)
-        fillShape(ctx, [(x + 3, y + 2), (x + 34, y + 5), (x + 27, y + 12), (x + 34, y + 20), (x + 3, y + 19)], Self.inkColor)
-        fillShape(ctx, [(x + 4, y + 4), (x + 30, y + 6), (x + 24, y + 12), (x + 30, y + 18), (x + 4, y + 17)], color)
-        drawRice(ctx, x + 14, y + 11, 0.41)
     }
 }
