@@ -155,6 +155,7 @@ enum PetDialog {
         }
     }
 
+    @MainActor
     private final class ButtonHandler: NSObject {
         var confirmed = false
         @objc func accept() {
