@@ -241,6 +241,9 @@ final class DeskPet: NSObject, NSApplicationDelegate {
 
     @objc private func handleActiveAppChanged(_ notification: Notification) {
         invalidateFullScreen()
+        if (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == ChromeProcesses.bundleID {
+            watch.nextRead = .distantPast // Leave the background back-off as soon as Chrome comes forward.
+        }
         watch.nextPoll = .distantPast
         updateWatch()
     }

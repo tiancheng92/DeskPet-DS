@@ -94,9 +94,30 @@ enum BilibiliScript {
     }
     """#
 
+    /// Returned by `invocation` when the page does not have this version of the helper yet.
+    static let missingHelper = "__deskpet_install__"
+
+    /// Versioned so a page that still holds an older helper (from a previous app build) gets the current one.
+    static let helperKey: String = {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325 // FNV-1a
+        for byte in pageScript.utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3
+        }
+        return "lab.deskpet.whale.page." + String(hash, radix: 16)
+    }()
+
+    /// Defines the page helper once per page (it survives bilibili's in-page navigation) instead of resending ~5 KB per poll.
+    static let installScript = "globalThis[Symbol.for('\(helperKey)')]=(\(pageScript));'installed'"
+
+    /// Small per-poll call; answers `missingHelper` until `installScript` has run in this page.
+    static func invocation(mode: String, inline: Bool) -> String {
+        let safeMode = ["summary", "geometry", "availability"].contains(mode) ? mode : "geometry"
+        return "(()=>{const f=globalThis[Symbol.for('\(helperKey)')];return typeof f==='function'?f('\(safeMode)',\(inline)):'\(missingHelper)'})()"
+    }
+
     /// In-process AppleScript handler compiled once lazily and invoked via Apple Event subroutine dispatch (zero `osascript` subprocess spawns).
     static let chromeBridgeSource = #"""
-    on sampleChrome(jsInlineTrue, jsInlineFalse, chromeVisible, hasNative, allowChromeFallback)
+    on sampleChrome(jsInlineTrue, jsInlineFalse, jsInstall, chromeVisible, hasNative, allowChromeFallback)
         with timeout of 8 seconds
             if application id "com.google.Chrome" is not running then return ""
             tell application id "com.google.Chrome"
@@ -123,6 +144,10 @@ enum BilibiliScript {
                             set jsCode to jsInlineFalse
                         end if
                         set res to execute t javascript jsCode
+                        if res is "__deskpet_install__" then
+                            execute t javascript jsInstall
+                            set res to execute t javascript jsCode
+                        end if
                         if res is not missing value and res is not "" then
                             if res contains "\"kind\":\"native\"" or res contains "\"kind\":\"document\"" then
                                 return res
@@ -147,6 +172,8 @@ private final class ChromeAppleScriptRunner: @unchecked Sendable {
     static let shared = ChromeAppleScriptRunner()
     private let queue = DispatchQueue(label: "lab.deskpet.chromewatch.applescript", qos: .utility)
     private var compiledScript: NSAppleScript?
+    /// Built once; only forwarded to Chrome for tabs that do not have the helper yet.
+    private lazy var installDescriptor = NSAppleEventDescriptor(string: BilibiliScript.installScript)
 
     private static let kASAppleScriptSuite: AEEventClass = 0x6173_6372 // 'ascr'
     private static let kASSubroutineEvent: AEEventID = 0x7073_6272     // 'psbr'
@@ -154,10 +181,9 @@ private final class ChromeAppleScriptRunner: @unchecked Sendable {
     private static let keyDirectObject: AEKeyword = 0x2d2d_2d2d        // '----'
 
     func sample(mode: String, visible: Bool, native: Bool) async throws -> BiliCue? {
-        let safeMode = ["summary", "geometry", "availability"].contains(mode) ? mode : "geometry"
-        let jsTrue = "(\(BilibiliScript.pageScript))(\"\(safeMode)\",true)"
-        let jsFalse = "(\(BilibiliScript.pageScript))(\"\(safeMode)\",false)"
-        let allowFallback = safeMode != "summary"
+        let jsTrue = BilibiliScript.invocation(mode: mode, inline: true)
+        let jsFalse = BilibiliScript.invocation(mode: mode, inline: false)
+        let allowFallback = mode != "summary"
 
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
@@ -193,9 +219,10 @@ private final class ChromeAppleScriptRunner: @unchecked Sendable {
         let params = NSAppleEventDescriptor.list()
         params.insert(NSAppleEventDescriptor(string: jsTrue), at: 1)
         params.insert(NSAppleEventDescriptor(string: jsFalse), at: 2)
-        params.insert(NSAppleEventDescriptor(boolean: visible), at: 3)
-        params.insert(NSAppleEventDescriptor(boolean: native), at: 4)
-        params.insert(NSAppleEventDescriptor(boolean: allowFallback), at: 5)
+        params.insert(installDescriptor, at: 3)
+        params.insert(NSAppleEventDescriptor(boolean: visible), at: 4)
+        params.insert(NSAppleEventDescriptor(boolean: native), at: 5)
+        params.insert(NSAppleEventDescriptor(boolean: allowFallback), at: 6)
 
         let event = NSAppleEventDescriptor.appleEvent(
             withEventClass: Self.kASAppleScriptSuite,
@@ -231,6 +258,37 @@ struct BiliCue: Decodable, Sendable {
     func frame(desktopTop: CGFloat) -> CGRect? {
         guard let rect, rect.count == 4, rect.allSatisfy(\.isFinite), rect[2] > 0, rect[3] > 0 else { return nil }
         return CGRect(x: rect[0], y: desktopTop - rect[1] - rect[3], width: rect[2], height: rect[3])
+    }
+}
+
+/// Chrome's running state, kept current from NSWorkspace launch/terminate notifications instead of
+/// calling `runningApplications(withBundleIdentifier:)` on every watch cycle.
+@MainActor
+final class ChromeProcesses {
+    nonisolated static let bundleID = "com.google.Chrome"
+    static let shared = ChromeProcesses()
+    private(set) var pids: Set<pid_t>
+    var isRunning: Bool { !pids.isEmpty }
+    private var tokens: [NSObjectProtocol] = []
+
+    private init() {
+        pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).map(\.processIdentifier))
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            tokens.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == Self.bundleID else { return }
+                let pid = app.processIdentifier
+                let launched = note.name == NSWorkspace.didLaunchApplicationNotification
+                MainActor.assumeIsolated {
+                    if launched { self?.pids.insert(pid) } else { self?.pids.remove(pid) }
+                }
+            })
+        }
+    }
+
+    static var isFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID
     }
 }
 
@@ -270,10 +328,10 @@ final class ChromeWatch {
     }
 
     func pollFrame(rows cachedRows: [[String: Any]]? = nil) -> (id: CGWindowID, rect: CGRect, layer: Int)? {
-        let pids = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").map(\.processIdentifier)
+        let pids = ChromeProcesses.shared.pids
         guard !pids.isEmpty, let top = NSScreen.screens.first?.frame.maxY,
               let rows = cachedRows ?? WindowPerch.copyOnScreenWindows() else { return nil }
-        return Self.frame(in: rows, pids: Set(pids), desktopTop: top)
+        return Self.frame(in: rows, pids: pids, desktopTop: top)
     }
 
     var acceptsNativeFrame: Bool {
@@ -286,10 +344,10 @@ final class ChromeWatch {
     }
 
     static func sample(mode: String, native: Bool = false) async throws -> BiliCue? {
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty else { return nil }
+        guard ChromeProcesses.shared.isRunning else { return nil }
         try Task.checkCancellation()
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let visible = front == "com.google.Chrome" || front == Bundle.main.bundleIdentifier
+        let visible = front == ChromeProcesses.bundleID || front == Bundle.main.bundleIdentifier
         let cue = try await ChromeAppleScriptRunner.shared.sample(mode: mode, visible: visible, native: native)
         try Task.checkCancellation()
         return cue
@@ -318,6 +376,17 @@ final class ChromeWatch {
         throw ExtensionError("视频字幕仍在加载，稍后可以重试。")
     }
 
+    /// Seconds until the next `execute javascript` round. Fast (1–2.8 s) only while something on screen can move:
+    /// Chrome is frontmost (inline mini player), a native PiP window exists, or the last cue was a mini/document/native
+    /// player. Otherwise Chrome is in the background with nothing to follow, so back off to 12 s.
+    nonisolated static func pollInterval(kind: String?, ready: Bool?, alreadySummarized: Bool, chromeFrontmost: Bool, hasPiPWindow: Bool) -> TimeInterval {
+        let following = kind == "mini" || kind == "document" || kind == "native"
+        guard chromeFrontmost || hasPiPWindow || following else { return 12 }
+        guard let kind else { return 2.8 }
+        if kind == "mini" || kind == "document" { return 1.0 }
+        return alreadySummarized || ready == true ? 2.5 : 1.0
+    }
+
     /// Adaptive polling interval reduces Apple Event IPC with Chrome when idle or already summarized.
     func readPlayer(alreadySummarized: Bool, completion: @escaping @MainActor (Bool) -> Void) {
         guard !reading, Date() >= nextRead else { return }
@@ -331,16 +400,8 @@ final class ChromeWatch {
                 guard version == revision, enabled else { return }
                 cue = sample
                 updated = Date()
-                let interval: TimeInterval
-                if sample == nil {
-                    interval = 2.8
-                } else if sample?.kind == "mini" || sample?.kind == "document" {
-                    interval = 1.0
-                } else if alreadySummarized || sample?.ready == true {
-                    interval = 2.5
-                } else {
-                    interval = 1.0
-                }
+                let interval = Self.pollInterval(kind: sample?.kind, ready: sample?.ready, alreadySummarized: alreadySummarized,
+                                                 chromeFrontmost: ChromeProcesses.isFrontmost, hasPiPWindow: windowID != nil)
                 nextRead = Date().addingTimeInterval(interval)
                 completion(false)
             } catch {
@@ -485,8 +546,7 @@ extension DeskPet {
         } else {
             pet.follow(nil, on: .zero)
         }
-        guard watch.enabled, !pet.activity.isSleeping,
-              !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty else { return }
+        guard watch.enabled, !pet.activity.isSleeping, ChromeProcesses.shared.isRunning else { return }
         let summarized = watch.cue?.video != nil && completedVideo == watch.cue?.video
         watch.readPlayer(alreadySummarized: summarized) { [weak self] failed in
             guard let self else { return }
