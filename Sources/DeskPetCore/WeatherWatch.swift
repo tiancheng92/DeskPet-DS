@@ -16,6 +16,8 @@ final class WeatherWatch: NSObject, @preconcurrency CLLocationManagerDelegate {
     private let session: URLSession
     private let manager = CLLocationManager()
     private var fetching = false
+    private var failures = 0
+    private var retryAt = Date.distantPast
     private(set) var current: WeatherSnapshot?
     var onUpdate: ((WeatherSnapshot) -> Void)?
 
@@ -34,9 +36,18 @@ final class WeatherWatch: NSObject, @preconcurrency CLLocationManagerDelegate {
         return .clear
     }
 
-    func refreshIfNeeded(enabled: Bool, force: Bool = false) {
+    /// Delay before the next automatic attempt after `failures` consecutive failures: 30 s doubling up to 30 min.
+    nonisolated static func retryDelay(afterFailures failures: Int) -> TimeInterval {
+        guard failures > 0 else { return 0 }
+        return min(1800, 30 * pow(2, Double(min(failures - 1, 16))))
+    }
+
+    func refreshIfNeeded(enabled: Bool, force: Bool = false, now: Date = Date()) {
         guard enabled, !fetching else { return }
-        if !force, let current, Date().timeIntervalSince(current.updatedAt) < 3600 { return }
+        if !force {
+            if let current, now.timeIntervalSince(current.updatedAt) < 3600 { return }
+            if now < retryAt { return }
+        }
         let status = manager.authorizationStatus
         guard status == .authorizedAlways else { return }
         fetching = true
@@ -45,20 +56,29 @@ final class WeatherWatch: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard fetching, let fix = locations.last else { fetching = false; return }
+        guard fetching, let fix = locations.last else { finish(success: false); return }
         let lat = fix.coordinate.latitude
         let lon = fix.coordinate.longitude
         let session = self.session
         Task { @MainActor [weak self] in
-            defer { self?.fetching = false }
-            guard let snapshot = try? await Self.fetch(latitude: lat, longitude: lon, session: session) else { return }
+            guard let snapshot = try? await Self.fetch(latitude: lat, longitude: lon, session: session) else {
+                self?.finish(success: false)
+                return
+            }
             self?.current = snapshot
+            self?.finish(success: true)
             self?.onUpdate?(snapshot)
         }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        finish(success: false)
+    }
+
+    private func finish(success: Bool) {
         fetching = false
+        failures = success ? 0 : failures + 1
+        retryAt = Date().addingTimeInterval(Self.retryDelay(afterFailures: failures))
     }
 
     nonisolated static func fetch(latitude: Double, longitude: Double, session: URLSession) async throws -> WeatherSnapshot {

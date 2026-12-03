@@ -185,4 +185,53 @@ struct BilibiliScriptTests {
         let errors = context.objectForKeyedSubscript("errors")?.toArray() as? [String] ?? []
         #expect(errors.isEmpty, "JS assertions failed: \(errors.joined(separator: "; "))")
     }
+
+    @Test("页内助手只注入一次，后续轮询只发送短调用")
+    func helperIsInstalledOncePerPage() throws {
+        let context = try #require(JSContext())
+        var jsException: String?
+        context.exceptionHandler = { _, exception in
+            jsException = exception?.toString()
+        }
+        context.evaluateScript(#"""
+        class URLSearchParams { constructor(s) { this.s = s } get() { return null } }
+        globalThis.location = {origin: 'https://www.bilibili.com', pathname: '/video/BV1xx411c7mD/', search: ''}
+        globalThis.document = {pictureInPictureElement: null, hidden: false, querySelector: () => null}
+        """#)
+        let geometry = BilibiliScript.invocation(mode: "geometry", inline: false)
+        #expect(geometry.utf8.count < 300, "per-poll call should not carry the page script")
+        #expect(BilibiliScript.invocation(mode: "bogus", inline: true) == BilibiliScript.invocation(mode: "geometry", inline: true))
+
+        // A fresh page answers with the sentinel the AppleScript bridge uses to send the installer.
+        #expect(context.evaluateScript(geometry)?.toString() == BilibiliScript.missingHelper)
+        #expect(context.evaluateScript(BilibiliScript.installScript)?.toString() == "installed")
+        #expect(context.evaluateScript(geometry)?.toString() == "")
+
+        // The installed helper keeps reading live page state on every call.
+        context.evaluateScript(#"""
+        globalThis.documentPictureInPicture = {window: {closed: false, screenX: 100, screenY: 200, outerWidth: 400, outerHeight: 250,
+            document: {querySelector: () => ({})}}}
+        """#)
+        let cue = try #require(context.evaluateScript(geometry)?.toString())
+        let decoded = try JSONDecoder().decode(BiliCue.self, from: Data(cue.utf8))
+        #expect(decoded.kind == "document" && decoded.rect == [100, 200, 400, 250] && decoded.video == "/video/BV1xx411c7mD/?1")
+        #expect(jsException == nil, "JS error: \(jsException ?? "")")
+    }
+
+    @Test("后台无小窗时退避轮询，前台或有小窗时快速轮询")
+    func watchPollIntervalBacksOffInBackground() {
+        func interval(_ kind: String?, ready: Bool? = nil, summarized: Bool = false, front: Bool = false, pip: Bool = false) -> TimeInterval {
+            ChromeWatch.pollInterval(kind: kind, ready: ready, alreadySummarized: summarized, chromeFrontmost: front, hasPiPWindow: pip)
+        }
+        #expect(interval(nil) == 12)
+        #expect(interval("page") == 12)
+        #expect(interval(nil, front: true) == 2.8)
+        #expect(interval(nil, pip: true) == 2.8)
+        #expect(interval("mini") == 1.0)
+        #expect(interval("document") == 1.0)
+        #expect(interval("native", ready: false) == 1.0)
+        #expect(interval("native", ready: true) == 2.5)
+        #expect(interval("chrome", summarized: true, pip: true) == 2.5)
+        #expect(interval("chrome", front: true) == 1.0)
+    }
 }
