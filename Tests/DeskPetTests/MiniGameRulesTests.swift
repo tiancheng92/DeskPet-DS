@@ -165,4 +165,31 @@ struct MiniGameRulesTests {
         #expect(gWin.turn == 0)
         #expect(gWin.winLine.count >= 5)
     }
+
+    @Test("棋盘格的 VoiceOver 描述：坐标、棋子、可落子、最新一手与提示")
+    func boardCellDescriptions() {
+        #expect(MiniGameDescriptions.gomokuCoordinate(0) == "A1")
+        #expect(MiniGameDescriptions.gomokuCoordinate(112) == "H8")
+        #expect(MiniGameDescriptions.gomokuCoordinate(224) == "O15")
+
+        var tic: [TicTacToe.Mark?] = Array(repeating: nil, count: 9)
+        tic[0] = .x; tic[4] = .o
+        #expect(MiniGameDescriptions.ticCell(tic, index: 0, hint: nil) == "第 1 行第 1 列，你的筷子 ×")
+        #expect(MiniGameDescriptions.ticCell(tic, index: 4, hint: nil) == "第 2 行第 2 列，大肥鱼的水圈 ○")
+        #expect(MiniGameDescriptions.ticCell(tic, index: 8, hint: 8) == "第 3 行第 3 列，空，大肥鱼建议")
+        tic[1] = .x; tic[2] = .x
+        #expect(MiniGameDescriptions.ticCell(tic, index: 2, hint: nil).hasSuffix("连线"))
+
+        var reversi = ReversiGame()
+        #expect(MiniGameDescriptions.reversiCell(reversi, index: 19, hint: nil) == "第 3 行第 4 列，空，可落子")
+        #expect(MiniGameDescriptions.reversiCell(reversi, index: 0, hint: nil) == "第 1 行第 1 列，空")
+        #expect(MiniGameDescriptions.reversiCell(reversi, index: 28, hint: nil) == "第 4 行第 5 列，黑子（你）")
+        reversi.play(at: 19)
+        #expect(MiniGameDescriptions.reversiCell(reversi, index: 19, hint: nil) == "第 3 行第 4 列，黑子（你），最新一手")
+
+        var gomoku = GomokuGame()
+        gomoku.play(at: 112)
+        #expect(MiniGameDescriptions.gomokuCell(gomoku, index: 112, hint: nil) == "H8，黑子（你），最新一手")
+        #expect(MiniGameDescriptions.gomokuCell(gomoku, index: 113, hint: 113) == "I8，空，大肥鱼建议")
+    }
 }

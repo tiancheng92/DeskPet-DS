@@ -118,22 +118,59 @@ extension DeskPet {
             guard let self, !self.chat.isVisible, !self.pet.systemResting, !self.pet.activity.isSleeping else { return }
             self.showBubble("刚在 B 站私信里回复你啦～", kind: .videoSummary)
         }
+        loaded.onChatReminderToggle = { [weak self] toggle, value in
+            self?.applyChatReminder(toggle, value)
+        }
+        loaded.onSetDeepSeekKey = { [weak self, weak loaded] in
+            self?.setKey()
+            loaded?.objectWillChange.send() // refresh the 已配置 / 未配置 badge
+        }
+        loaded.onStoreError = { [weak self] error in
+            self?.reportStoreError(error)
+        }
+        // The 更多开关 submenu can change these switches too; re-mirror them whenever the menu closes.
+        NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: menu, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.syncChatReminders() }
+        }
+        syncChatReminders()
         return loaded
+    }
+
+    /// Applies a switch flipped in the 「聊天与提醒」 settings pane through the same actions as the
+    /// 更多开关 menu items (which persist and update the menu), then mirrors the resulting state back.
+    func applyChatReminder(_ toggle: ChatReminderToggle, _ value: Bool) {
+        switch toggle {
+        case .chromeWatch: if watch.enabled != value { toggleWatch() }
+        case .biliSubtitles: if watch.subtitles != value { toggleSubtitles() }
+        case .agendaBubbles: if (agendaItem?.state == .on) != value { toggleAgenda() }
+        case .greetingsPaused: if paused != value { togglePause() }
+        }
+        syncChatReminders()
+    }
+
+    /// Mirrors the app's chat & reminder state into the settings model (never triggers the hooks).
+    func syncChatReminders() {
+        guard let library else { return }
+        library.setChatReminder(.chromeWatch, watch.enabled)
+        library.setChatReminder(.biliSubtitles, watch.subtitles)
+        library.setChatReminder(.agendaBubbles, agendaItem?.state == .on)
+        library.setChatReminder(.greetingsPaused, paused)
     }
 
     @objc func showExtensions() {
         do {
             let library = try getLibrary()
+            syncChatReminders()
             if settingsPanel == nil {
                 settingsPanel = PetInfoPanel(
                     title: "桌宠设置",
                     heading: "蓝色大肥鱼",
                     size: NSSize(width: 780, height: 600),
+                    minSize: ExtensionSettings.minimumWindowSize,
                     content: ExtensionSettings(library: library)
                 )
             }
-            NSApp.activate(ignoringOtherApps: true)
-            settingsPanel?.makeKeyAndOrderFront(nil)
+            (settingsPanel as? PetInfoPanel)?.present()
         } catch { PetToast.shared.show(error.localizedDescription, isError: true) }
     }
 
@@ -156,6 +193,7 @@ extension DeskPet {
                     title: "刷过的 B 站视频墙",
                     heading: "大肥鱼刷 B 站",
                     size: NSSize(width: 820, height: 620),
+                    minSize: BiliScrollWallView.minimumWindowSize,
                     content: BiliScrollWallView(
                         manager: library.biliScroll,
                         wallState: biliWallState,
@@ -174,8 +212,7 @@ extension DeskPet {
                 biliWallPanel = panel
             }
             cancelBiliCoverTrim()
-            NSApp.activate(ignoringOtherApps: true)
-            biliWallPanel?.makeKeyAndOrderFront(nil)
+            (biliWallPanel as? PetInfoPanel)?.present()
         } catch { PetToast.shared.show(error.localizedDescription, isError: true) }
     }
 

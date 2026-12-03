@@ -29,7 +29,7 @@ struct CreditsView: View {
                     }
                 }
             }.frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
-            .padding(16).background(Color(nsColor:ChatPalette.rice),in:RoundedRectangle(cornerRadius:12))
+            .padding(DeskPetTheme.Spacing.lg).background(Color(nsColor:ChatPalette.rice),in:RoundedRectangle(cornerRadius:DeskPetTheme.Radius.md))
             .padding(14)
         }
     }
@@ -41,8 +41,7 @@ extension DeskPet {
             if creditsPanel == nil {
                 creditsPanel = try PetInfoPanel(title:"素材署名",heading:"素材署名",content:CreditsView())
             }
-            NSApp.activate(ignoringOtherApps:true)
-            creditsPanel?.makeKeyAndOrderFront(nil)
+            (creditsPanel as? PetInfoPanel)?.present()
         } catch { PetToast.shared.show(error.localizedDescription, isError: true) }
     }
 }

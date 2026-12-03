@@ -76,6 +76,8 @@ enum DeskPetTheme {
 
         /// Badge for "already commented" etc. (white text, ≥4.5:1).
         static let warningBadge = pair(light: 0xA14C00, dark: 0xB35A0A)
+        /// Neutral badge such as "skipped" (white text, ≥4.5:1).
+        static let neutralBadge = pair(light: 0x4A4F57, dark: 0x505662)
 
         static func pair(light: Int, dark: Int) -> NSColor {
             NSColor(name: nil) { appearance in
