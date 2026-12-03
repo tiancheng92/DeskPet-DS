@@ -19,6 +19,8 @@ struct PetFrameRateState: Sendable {
     var reacting = false
     var perchedPose = false
     var peeking = false
+    /// Peeking and fully tucked behind the screen edge: not hovered, not waving, not emerging.
+    var peekTucked = false
     var windowTravel = false
     var inMiniGame = false
     var hasParticles = false
@@ -32,6 +34,9 @@ enum PetFrameRatePolicy {
     static let motionFPS = 60
     static let idleFPS = Clip.movieFPS
     static let smartPowerIdleSeconds: TimeInterval = 25
+    /// Motion / render rates while tucked into the full-screen corner with only the static tuck pose showing.
+    static let peekTuckedMotionFPS = 15
+    static let peekTuckedRenderFPS = 30
 
     private static func cap(_ state: PetFrameRateState) -> Int {
         let base = state.screenMaximum > 0 ? state.screenMaximum : motionFPS
@@ -42,6 +47,11 @@ enum PetFrameRatePolicy {
         state.performanceMode == .smartPower && (state.lowPower || state.idleSeconds > smartPowerIdleSeconds)
     }
 
+    /// Hidden in the corner and nothing is moving: hover/wave detection only needs a slow poll.
+    private static func peekResting(_ state: PetFrameRateState) -> Bool {
+        state.peeking && state.peekTucked && !state.squashing && !state.reacting && !state.dragging && !state.blinking
+    }
+
     /// CADisplayLink rate for moving the window.
     static func motion(_ state: PetFrameRateState) -> Int {
         let cap = cap(state)
@@ -49,6 +59,7 @@ enum PetFrameRatePolicy {
         if state.dragging || state.activity == .walk || state.windowRecentlyMoving { return min(120, cap) }
         if state.systemResting { return state.activity == .sleep ? 4 : min(motionFPS, cap) }
         if state.activity == .sleep { return 12 }
+        if peekResting(state) { return min(peekTuckedMotionFPS, cap) }
         let expressive = state.activity != .idle || state.reacting || state.perchedPose
         if state.peeking || state.squashing || state.windowTravel || state.inMiniGame || expressive {
             return min(motionFPS, cap)
@@ -63,6 +74,7 @@ enum PetFrameRatePolicy {
         let cap = cap(state)
         if state.systemResting { return state.activity == .sleep ? 4 : min(idleFPS, cap) }
         if state.activity == .sleep { return 12 }
+        if peekResting(state) && !state.hasParticles { return min(peekTuckedRenderFPS, cap) }
         if state.performanceMode == .eco30 { return min(30, cap) }
         let expressive = state.activity != .idle || state.reacting || state.perchedPose || state.dragging || state.blinking
         if state.peeking || state.squashing || state.hasParticles || state.windowTravel || state.inMiniGame || expressive {
@@ -308,6 +320,12 @@ enum CornerPeek {
     /// Beat inside the repeating mitten-wave cycle that starts once the pet settled into the corner.
     static func waveBeat(sinceSettled elapsed: Double) -> Double {
         max(0, elapsed).truncatingRemainder(dividingBy: wavePeriod)
+    }
+
+    /// Whether the mitten wave is playing at `beat`, or starts within `lead` seconds (so a slow
+    /// display link is back at full rate before the first wave pose).
+    static func isWaving(beat: Double, lead: Double = 0.1) -> Bool {
+        beat < waveDuration || beat >= wavePeriod - lead
     }
 
     /// Index into the 13 mitten warp poses for a wave beat, or `nil` outside the waving part of the cycle.

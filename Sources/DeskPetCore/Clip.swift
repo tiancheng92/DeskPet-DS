@@ -8,7 +8,7 @@ private struct RawFrameBuffer: @unchecked Sendable {
 }
 
 /// Lock-protected pool of 16-byte-aligned BGRA frame buffers keyed by byteCount
-/// so 24fps streaming performs zero heap allocations / `bzero` churn in steady state.
+/// so 60 fps streaming performs zero heap allocations / `bzero` churn in steady state.
 private final class RGBABufferPool: @unchecked Sendable {
     static let shared = RGBABufferPool()
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -152,13 +152,8 @@ private final class DecodedFrame: @unchecked Sendable {
     }
 
     func canvasRect(within frameInCanvas: CGRect) -> CGRect {
-        let sx = frameInCanvas.width / CGFloat(fullWidth)
-        let sy = frameInCanvas.height / CGFloat(fullHeight)
-        let minX = frameInCanvas.minX + CGFloat(cropX) * sx
-        let width = CGFloat(cropWidth) * sx
-        let maxY = frameInCanvas.maxY - CGFloat(cropY) * sy
-        let height = CGFloat(cropHeight) * sy
-        return CGRect(x: minX, y: maxY - height, width: width, height: height)
+        cropCanvasRect(CropBox(x: cropX, y: cropY, w: cropWidth, h: cropHeight), fullWidth: fullWidth, fullHeight: fullHeight,
+                       within: frameInCanvas)
     }
 }
 
@@ -369,6 +364,91 @@ private final class PixelBufferBox: @unchecked Sendable {
     init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
 }
 
+/// Canvas-space rectangle covered by a crop of a `fullWidth`x`fullHeight` movie frame drawn into `frameInCanvas`.
+private func cropCanvasRect(_ crop: CropBox, fullWidth: Int, fullHeight: Int, within frameInCanvas: CGRect) -> CGRect {
+    let sx = frameInCanvas.width / CGFloat(max(1, fullWidth))
+    let sy = frameInCanvas.height / CGFloat(max(1, fullHeight))
+    let minX = frameInCanvas.minX + CGFloat(crop.x) * sx
+    let width = CGFloat(crop.w) * sx
+    let maxY = frameInCanvas.maxY - CGFloat(crop.y) * sy
+    let height = CGFloat(crop.h) * sy
+    return CGRect(x: minX, y: maxY - height, width: width, height: height)
+}
+
+/// A Metal-compatible 32BGRA pixel buffer holding `crop` of a `fullWidth`x`fullHeight` movie frame.
+/// Streamed frames use the whole frame; warm-cache frames are tight alpha crops (~1/4 of the bytes).
+private final class MetalFrameBuffer: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+    let crop: CropBox
+    let fullWidth: Int
+    let fullHeight: Int
+    let byteCount: Int
+
+    init(buffer: CVPixelBuffer, crop: CropBox, fullWidth: Int, fullHeight: Int) {
+        self.buffer = buffer
+        self.crop = crop
+        self.fullWidth = fullWidth
+        self.fullHeight = fullHeight
+        byteCount = CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer)
+    }
+
+    convenience init(fullFrame buffer: CVPixelBuffer) {
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        self.init(buffer: buffer, crop: CropBox(x: 0, y: 0, w: w, h: h), fullWidth: w, fullHeight: h)
+    }
+
+    /// Copies the tight alpha crop of a decoded frame into a new IOSurface-backed buffer
+    /// so the warm cache does not pin full 640x360 decoder surfaces.
+    static func croppedCopy(of source: CVPixelBuffer, sample: Int, cropCache: CropCache) -> MetalFrameBuffer? {
+        guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+        guard let srcBase = CVPixelBufferGetBaseAddress(source) else { return nil }
+        let width = CVPixelBufferGetWidth(source)
+        let height = CVPixelBufferGetHeight(source)
+        let srcRowBytes = CVPixelBufferGetBytesPerRow(source)
+        let crop: CropBox
+        if let cached = cropCache.box(for: sample), cached.x + cached.w <= width, cached.y + cached.h <= height {
+            crop = cached
+        } else {
+            let computed = computeTightCrop(srcBase: srcBase, srcRowBytes: srcRowBytes, width: width, height: height)
+            crop = CropBox(x: computed.x, y: computed.y, w: computed.w, h: computed.h)
+            cropCache.store(crop, for: sample)
+        }
+        let attributes: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var created: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, crop.w, crop.h, kCVPixelFormatType_32BGRA,
+                                  attributes as CFDictionary, &created) == kCVReturnSuccess,
+              let copy = created,
+              CVPixelBufferLockBaseAddress(copy, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(copy, []) }
+        guard let dstBase = CVPixelBufferGetBaseAddress(copy) else { return nil }
+        let dstRowBytes = CVPixelBufferGetBytesPerRow(copy)
+        let rowBytes = crop.w * 4
+        for row in 0..<crop.h {
+            memcpy(dstBase.advanced(by: row * dstRowBytes),
+                   srcBase.advanced(by: (crop.y + row) * srcRowBytes + crop.x * 4),
+                   rowBytes)
+        }
+        return MetalFrameBuffer(buffer: copy, crop: crop, fullWidth: width, fullHeight: height)
+    }
+}
+
+/// Lock-protected cancellation flag shared with a background warm pass.
+private final class CancelFlag: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: false)
+    var isCancelled: Bool { lock.withLock { $0 } }
+    func cancel() { lock.withLock { $0 = true } }
+}
+
+/// A frame ready for `MetalPetView`: the pixel buffer plus the canvas rectangle it covers.
+struct MetalFrame {
+    let buffer: CVPixelBuffer
+    let canvasRect: CGRect
+}
+
 /// Converts a 32BGRA CVPixelBuffer into a tightly cropped, pooled, top-down 32BGRA buffer.
 /// Reuses cached per-sample crop bounds (`CropCache`) so looping clips skip pixel scanning completely after pass 1.
 private func pixelBufferToFrame(_ buffer: CVPixelBuffer, sample: Int, cleanCPU: Bool = false, cropCache: CropCache? = nil) -> DecodedFrame? {
@@ -422,76 +502,85 @@ private func pixelBufferToFrame(_ buffer: CVPixelBuffer, sample: Int, cleanCPU: 
     )
 }
 
-/// Dedicated zero-copy background Metal decoder with a 4-frame `CVPixelBuffer` lookahead
-/// (absorbs 10-second loop wraps at 60fps with zero main-thread decoder cold starts).
-private final class AsyncMetalDecoder: @unchecked Sendable {
-    private static let lookaheadCount = 4
+/// Background sequential clip decoder with a stride-aware 4-frame lookahead (see `PlaybackLookahead`).
+///
+/// The reader only ever moves forward: it decodes through gaps of up to `PlaybackLookahead.maxForwardGap`
+/// samples and reopens (keyframe seek) only for backward jumps, loop wraps and long seeks. Low display-link
+/// rates (12 Hz sleep / 4 Hz system rest at 60 fps → 5 / 15 samples per tick) therefore hit the buffer
+/// instead of tearing the reader down every tick.
+private final class AsyncLookaheadDecoder<Frame: AnyObject & Sendable>: @unchecked Sendable {
     private let url: URL
-    private let sampleCount: Int
     private let fps: Int
-    private let queue = DispatchQueue(label: "lab.deskpet.clip.metaldecode", qos: .userInitiated)
+    private let rules: PlaybackLookahead
+    private let outputSettings: [String: Any]
+    private let convert: @Sendable (CVPixelBuffer, Int) -> Frame?
+    private let queue: DispatchQueue
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    private struct State {
-        var buffer: [Int: PixelBufferBox] = [:]
+    private struct State: Sendable {
+        var buffer: [Int: Frame] = [:]
         var scheduled = false
-        var desiredStart = 0
-        var loopForward = false
+        var anchor = -1
+        var stride = 1
         var generation = 0
     }
 
+    // Accessed strictly on `queue`.
     private var asset: AVMovie?
     private var track: AVAssetTrack?
     private var reader: AVAssetReader?
     private var output: AVAssetReaderTrackOutput?
-    private var lastSample = -1
+    private var lastSample: Int?
 
-    init(url: URL, sampleCount: Int, fps: Int) {
+    init(
+        url: URL,
+        sampleCount: Int,
+        fps: Int,
+        loop: Bool,
+        label: String,
+        outputSettings: [String: Any],
+        convert: @escaping @Sendable (CVPixelBuffer, Int) -> Frame?
+    ) {
         self.url = url
-        self.sampleCount = sampleCount
         self.fps = fps
+        self.rules = PlaybackLookahead(sampleCount: sampleCount, loop: loop)
+        self.outputSettings = outputSettings
+        self.convert = convert
+        self.queue = DispatchQueue(label: label, qos: .userInitiated)
     }
 
     deinit {
-        let r = reader
-        r?.cancelReading()
+        let reader = self.reader
+        reader?.cancelReading()
     }
 
-    func take(sample: Int) -> CVPixelBuffer? {
-        lock.withLock { $0.buffer.removeValue(forKey: sample) }?.buffer
-    }
-
-    private func windowIndices(from start: Int, loop: Bool) -> [Int] {
-        guard sampleCount > 0 else { return [] }
-        var indices: [Int] = []
-        indices.reserveCapacity(Self.lookaheadCount)
-        for offset in 0..<Self.lookaheadCount {
-            let raw = start + offset
-            let idx: Int
-            if loop {
-                idx = ((raw % sampleCount) + sampleCount) % sampleCount
-            } else {
-                guard raw < sampleCount else { break }
-                idx = raw
-            }
-            if !indices.contains(idx) { indices.append(idx) }
+    /// Removes and returns the buffered frame closest to `sample` (within `tolerance` samples).
+    func take(near sample: Int, tolerance: Int) -> Frame? {
+        lock.withLock { state in
+            guard let match = rules.nearest(to: sample, in: state.buffer.keys, tolerance: tolerance) else { return nil }
+            return state.buffer.removeValue(forKey: match)
         }
-        return indices
     }
 
-    func prefetchAhead(from nextSample: Int, loop: Bool) {
-        let wrapped = loop ? ((nextSample % sampleCount) + sampleCount) % sampleCount : nextSample
-        guard wrapped >= 0 && wrapped < sampleCount else { return }
-        let window = windowIndices(from: wrapped, loop: loop)
+    /// Plans the lookahead for playback continuing after `anchor` at `stride` samples per tick and
+    /// wakes the decoder queue when any target is missing. Cheap when the window is already full.
+    func prefetch(after anchor: Int, stride: Int) {
+        let targets = rules.targets(after: anchor, stride: stride)
+        guard !targets.isEmpty else { return }
         let shouldDispatch = lock.withLock { state -> Bool in
-            state.desiredStart = wrapped
-            state.loopForward = loop
-            if state.buffer.count > Self.lookaheadCount {
-                let keep = Set(window)
-                state.buffer = state.buffer.filter { keep.contains($0.key) }
+            state.anchor = anchor
+            state.stride = stride
+            if state.buffer.keys.contains(where: { !rules.isAhead($0, of: anchor, stride: stride) })
+                || state.buffer.count > 2 * PlaybackLookahead.count {
+                let ahead = state.buffer.filter { rules.isAhead($0.key, of: anchor, stride: stride) }
+                if ahead.count <= 2 * PlaybackLookahead.count {
+                    state.buffer = ahead
+                } else {
+                    let keep = Set(targets)
+                    state.buffer = ahead.filter { keep.contains($0.key) }
+                }
             }
-            if window.allSatisfy({ state.buffer[$0] != nil }) { return false }
-            if state.scheduled { return false }
+            if state.scheduled || targets.allSatisfy({ state.buffer[$0] != nil }) { return false }
             state.scheduled = true
             return true
         }
@@ -504,6 +593,8 @@ private final class AsyncMetalDecoder: @unchecked Sendable {
             state.generation += 1
             state.buffer.removeAll()
             state.scheduled = false
+            state.anchor = -1
+            state.stride = 1
             return state.generation
         }
         queue.async { [weak self] in
@@ -518,7 +609,7 @@ private final class AsyncMetalDecoder: @unchecked Sendable {
         reader?.cancelReading()
         reader = nil
         output = nil
-        lastSample = -1
+        lastSample = nil
     }
 
     private func ensureTrack() -> (AVMovie, AVAssetTrack)? {
@@ -530,182 +621,12 @@ private final class AsyncMetalDecoder: @unchecked Sendable {
         return (loaded, first)
     }
 
-    private func decodeOnQueue(_ index: Int) -> PixelBufferBox? {
-        if output == nil || index <= lastSample || index > lastSample + 6 {
+    private func decodeOnQueue(_ index: Int) -> Frame? {
+        if output == nil || PlaybackLookahead.needsReopen(lastDecoded: lastSample, target: index) {
             closeReader()
             guard let (loaded, videoTrack) = ensureTrack(),
                   let next = try? AVAssetReader(asset: loaded) else { return nil }
-            let stream = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferMetalCompatibilityKey as String: true
-            ])
-            guard next.canAdd(stream) else { return nil }
-            next.add(stream)
-            next.timeRange = CMTimeRange(start: CMTime(value: Int64(index), timescale: Int32(fps)), duration: .positiveInfinity)
-            guard next.startReading() else { return nil }
-            reader = next
-            output = stream
-            lastSample = index - 1
-        }
-        while let sb = output?.copyNextSampleBuffer() {
-            lastSample = Int((sb.presentationTimeStamp.seconds * Double(fps)).rounded())
-            guard lastSample >= index else { continue }
-            guard let pb = sb.imageBuffer else { return nil }
-            return PixelBufferBox(pb)
-        }
-        closeReader()
-        return nil
-    }
-
-    private func fillLookahead() {
-        while true {
-            let work = lock.withLock { state -> (targets: [Int], gen: Int)? in
-                let window = windowIndices(from: state.desiredStart, loop: state.loopForward)
-                let targets = window.filter { state.buffer[$0] == nil }
-                if targets.isEmpty {
-                    state.scheduled = false
-                    return nil
-                }
-                return (targets, state.generation)
-            }
-            guard let work else { return }
-            for idx in work.targets {
-                if lock.withLock({ $0.generation }) != work.gen { return }
-                guard let box = decodeOnQueue(idx) else { continue }
-                lock.withLock { state in
-                    if state.generation == work.gen {
-                        state.buffer[idx] = box
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Dedicated background sequential decoder with a 4-frame lookahead buffer (~2.5 MB)
-/// so playback absorbs loop wraps and fast walk/dance transitions without ever blocking the main thread.
-private final class AsyncFrameDecoder: @unchecked Sendable {
-    private static let lookaheadCount = 4
-    private let url: URL
-    private let sampleCount: Int
-    private let fps: Int
-    private let cropCache: CropCache
-    private let queue = DispatchQueue(label: "lab.deskpet.clip.decode", qos: .userInitiated)
-    private let lock = OSAllocatedUnfairLock(initialState: State())
-
-    private struct State {
-        var buffer: [Int: DecodedFrame] = [:]
-        var scheduled = false
-        var desiredStart = 0
-        var loopForward = false
-        var generation = 0
-    }
-
-    // Accessed strictly on `queue`.
-    private var asset: AVMovie?
-    private var track: AVAssetTrack?
-    private var reader: AVAssetReader?
-    private var output: AVAssetReaderTrackOutput?
-    private var lastSample = -1
-
-    init(url: URL, sampleCount: Int, fps: Int, cropCache: CropCache) {
-        self.url = url
-        self.sampleCount = sampleCount
-        self.fps = fps
-        self.cropCache = cropCache
-    }
-
-    deinit {
-        let reader = self.reader
-        reader?.cancelReading()
-    }
-
-    func take(sample: Int) -> DecodedFrame? {
-        lock.withLock { $0.buffer.removeValue(forKey: sample) }
-    }
-
-    private func windowIndices(from start: Int, loop: Bool) -> [Int] {
-        guard sampleCount > 0 else { return [] }
-        var indices: [Int] = []
-        indices.reserveCapacity(Self.lookaheadCount)
-        for offset in 0..<Self.lookaheadCount {
-            let raw = start + offset
-            let idx: Int
-            if loop {
-                idx = ((raw % sampleCount) + sampleCount) % sampleCount
-            } else {
-                guard raw < sampleCount else { break }
-                idx = raw
-            }
-            if !indices.contains(idx) {
-                indices.append(idx)
-            }
-        }
-        return indices
-    }
-
-    func prefetchAhead(from nextSample: Int, loop: Bool) {
-        let wrapped = loop ? ((nextSample % sampleCount) + sampleCount) % sampleCount : nextSample
-        guard wrapped >= 0 && wrapped < sampleCount else { return }
-        let window = windowIndices(from: wrapped, loop: loop)
-        let shouldDispatch = lock.withLock { state -> Bool in
-            state.desiredStart = wrapped
-            state.loopForward = loop
-            if state.buffer.count > Self.lookaheadCount {
-                let keep = Set(window)
-                state.buffer = state.buffer.filter { keep.contains($0.key) }
-            }
-            if window.allSatisfy({ state.buffer[$0] != nil }) {
-                return false
-            }
-            if state.scheduled { return false }
-            state.scheduled = true
-            return true
-        }
-        guard shouldDispatch else { return }
-        queue.async { [weak self] in self?.fillLookahead() }
-    }
-
-    func stop() {
-        let gen = lock.withLock { state -> Int in
-            state.generation += 1
-            state.buffer.removeAll()
-            state.scheduled = false
-            return state.generation
-        }
-        queue.async { [weak self] in
-            guard let self else { return }
-            let current = self.lock.withLock { $0.generation }
-            if current == gen {
-                self.closeReader()
-            }
-        }
-    }
-
-    private func closeReader() {
-        reader?.cancelReading()
-        reader = nil
-        output = nil
-        lastSample = -1
-    }
-
-    private func ensureTrack() -> (AVMovie, AVAssetTrack)? {
-        if let asset, let track { return (asset, track) }
-        let loaded = AVMovie(url: url, options: nil)
-        guard let first = loaded.tracks.first(where: { $0.mediaType == .video }) else { return nil }
-        asset = loaded
-        track = first
-        return (loaded, first)
-    }
-
-    private func decodeOnQueue(_ index: Int) -> DecodedFrame? {
-        if output == nil || index <= lastSample || index > lastSample + 6 {
-            closeReader()
-            guard let (loaded, videoTrack) = ensureTrack(),
-                  let next = try? AVAssetReader(asset: loaded) else { return nil }
-            let stream = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-            ])
+            let stream = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: outputSettings)
             guard next.canAdd(stream) else { return nil }
             next.add(stream)
             next.timeRange = CMTimeRange(start: CMTime(value: Int64(index), timescale: Int32(fps)), duration: .positiveInfinity)
@@ -715,10 +636,11 @@ private final class AsyncFrameDecoder: @unchecked Sendable {
             lastSample = index - 1
         }
         while let sampleBuffer = output?.copyNextSampleBuffer() {
-            lastSample = Int((sampleBuffer.presentationTimeStamp.seconds * Double(fps)).rounded())
-            guard lastSample >= index else { continue }
+            let decoded = Int((sampleBuffer.presentationTimeStamp.seconds * Double(fps)).rounded())
+            lastSample = decoded
+            guard decoded >= index else { continue }
             guard let pb = sampleBuffer.imageBuffer else { return nil }
-            return pixelBufferToFrame(pb, sample: index, cropCache: cropCache)
+            return convert(pb, index)
         }
         closeReader()
         return nil
@@ -726,26 +648,30 @@ private final class AsyncFrameDecoder: @unchecked Sendable {
 
     private func fillLookahead() {
         while true {
-            let work = lock.withLock { state -> (targets: [Int], gen: Int)? in
-                let window = windowIndices(from: state.desiredStart, loop: state.loopForward)
-                let targets = window.filter { state.buffer[$0] == nil }
-                if targets.isEmpty {
+            let job = lock.withLock { state -> (index: Int, generation: Int)? in
+                let targets = rules.targets(after: state.anchor, stride: state.stride)
+                guard let next = targets.first(where: { state.buffer[$0] == nil }) else {
                     state.scheduled = false
                     return nil
                 }
-                return (targets, state.generation)
+                return (next, state.generation)
             }
-            guard let work else { return }
-            for idx in work.targets {
-                let currentGen = lock.withLock { $0.generation }
-                if currentGen != work.gen { return }
-                guard let frame = decodeOnQueue(idx) else { continue }
-                lock.withLock { state in
-                    if state.generation == work.gen {
-                        state.buffer[idx] = frame
-                    }
+            guard let job else { return }
+            let frame = decodeOnQueue(job.index)
+            let proceed = lock.withLock { state -> Bool in
+                // A newer generation owns `scheduled` (and may already have its own fill queued).
+                guard state.generation == job.generation else { return false }
+                guard let frame else {
+                    // Give up until the next `prefetch` instead of spinning on an undecodable sample.
+                    state.scheduled = false
+                    return false
                 }
+                if rules.isAhead(job.index, of: state.anchor, stride: state.stride) {
+                    state.buffer[job.index] = frame
+                }
+                return true
             }
+            guard proceed else { return }
         }
     }
 }
@@ -761,27 +687,47 @@ private final class CachedTextureFrame {
 
 @MainActor
 final class Clip {
-    // Walking and perching use the original 120 pose indices; movies play on their own 24 fps clock.
+    // Walking and perching use the original 120 pose indices; movies play on their own catalog clock
+    // (`clipFPS`, 60 fps for every bundled clip). `movieFPS` is only the fallback for idle-rate defaults.
     nonisolated static let count = 120, fps = 12.0, movieFPS = 24
     nonisolated static let canvas = CGSize(width: 384, height: 224)
     nonisolated static let footMargin: CGFloat = 39
     nonisolated static let maskWidth = 96, maskHeight = 56
+    /// Upper bound for one clip's warm Metal cache. The cropped walk stride (51 frames) measures ~15 MB and
+    /// the cropped perch breathing range (91 frames) ~19 MB; anything past the budget streams instead.
+    nonisolated static let metalCacheByteBudget = 40 * 1024 * 1024
+    /// Last-resort synchronous decode when the background decoder delivered nothing for this long.
+    nonisolated static let streamWatchdog: TimeInterval = 1.0
 
     private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+    private nonisolated static let warmQueue = DispatchQueue(label: "lab.deskpet.clip.warm", qos: .userInitiated)
 
     private let url: URL
-    private let movie: AVMovie
-    private let track: AVAssetTrack
     private let info: MovieInfo
     private let loopsForward: Bool
     private let cachedRange: ClosedRange<Int>?
+    /// First sample played after leaving `cachedRange` (walk: the stopping poses; wake: rising off the perch).
+    private let cachedRangeExit: Int?
+    private let lookahead: PlaybackLookahead
+    /// Opened lazily: only synchronous (self-test / SpriteKit / watchdog) decodes need the asset on the main thread.
+    private var loadedTrack: (movie: AVMovie, track: AVAssetTrack)?
     private nonisolated(unsafe) var reader: AVAssetReader?
     private var output: AVAssetReaderTrackOutput?
     private var lastSample = -1
     private var lastFrameData: DecodedFrame?
+    private var spriteStride = 1
+    private var lastSpriteRequest: Int?
     private var lastMetalSample = -1
-    private var lastMetalBuffer: CVPixelBuffer?
-    private var metalCache: [Int: CVPixelBuffer] = [:]
+    private var lastMetalBuffer: MetalFrameBuffer?
+    private var lastMetalRequest: Int?
+    private var metalStride = 1
+    private var metalMissSince: TimeInterval?
+    private var metalExitPrimed = false
+    private var metalCache: [Int: MetalFrameBuffer] = [:]
+    private var metalCacheBytes = 0
+    private var metalWarm: CancelFlag?
+    /// Set when a warm pass produced nothing (unreadable range) so playback does not retry it every tick.
+    private var metalWarmFailed = false
     private nonisolated(unsafe) var metalReader: AVAssetReader?
     private var metalOutput: AVAssetReaderTrackOutput?
     private var metalReaderLastSample = -1
@@ -790,51 +736,69 @@ final class Clip {
     private let textures: NSCache<NSNumber, CachedTextureFrame>?
     private var cachedSamples = Set<Int>()
     private var prewarmTask: Task<Void, Never>?
+    private var prewarmGeneration = 0
     private let cropCache = CropCache()
-    private let prefetcher: AsyncFrameDecoder
-    private let metalPrefetcher: AsyncMetalDecoder
+    private let prefetcher: AsyncLookaheadDecoder<DecodedFrame>
+    private let metalPrefetcher: AsyncLookaheadDecoder<PixelBufferBox>
     let frameInCanvas: CGRect
     var sampleCount: Int { info.frames }
     var clipFPS: Int { info.effectiveFPS }
 
+    /// Cheap: no asset I/O happens here. Decoders open the movie on their own queues when first used.
     init(_ action: Activity) throws {
         guard let info = action.info, let url = Bundle.main.url(forResource: info.name, withExtension: "mov", subdirectory: "Movies") else {
             throw ExtensionError("找不到动作素材：" + action.title)
         }
         self.url = url
         self.info = info
-        self.loopsForward = action == .idle || action == .sleep || action == .think
+        let loops = action == .idle || action == .sleep || action == .think
+        self.loopsForward = loops
+        lookahead = PlaybackLookahead(sampleCount: info.frames, loop: loops)
         frameInCanvas = CGRect(x: (Int(Self.canvas.width) - info.width) / 2, y: Int(Self.canvas.height) - info.top - info.height,
                                width: info.width, height: info.height)
-        movie = AVMovie(url: url, options: nil)
-        guard let track = movie.tracks.first(where: { $0.mediaType == .video }) else {
-            throw ExtensionError("无法读取动作视频：" + action.title)
-        }
-        self.track = track
         let effectiveFPS = info.effectiveFPS
-        prefetcher = AsyncFrameDecoder(url: url, sampleCount: info.frames, fps: effectiveFPS, cropCache: cropCache)
-        metalPrefetcher = AsyncMetalDecoder(url: url, sampleCount: info.frames, fps: effectiveFPS)
+        let cropCache = self.cropCache
+        prefetcher = AsyncLookaheadDecoder(
+            url: url, sampleCount: info.frames, fps: effectiveFPS, loop: loops, label: "lab.deskpet.clip.decode",
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA],
+            convert: { pb, sample in pixelBufferToFrame(pb, sample: sample, cropCache: cropCache) }
+        )
+        metalPrefetcher = AsyncLookaheadDecoder(
+            url: url, sampleCount: info.frames, fps: effectiveFPS, loop: loops, label: "lab.deskpet.clip.metaldecode",
+            outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ],
+            convert: { pb, _ in PixelBufferBox(pb) }
+        )
 
-        // Only cache compact, tightly-cropped hot working sets on demand (evicted after 30s idle):
-        // - walk running stride (poses 25..40)
-        // - wake perched breathing (poses 35..54)
+        // Only the poses that are actually looped get a warm cache (evicted after 30 s idle):
+        // - walk running stride: `WalkPlayback.stridePoses` 27..<37 (fractional poses reach up to 37)
+        // - wake perched breathing: `PerchedBreathing` poses 36...54
+        func poseSample(_ pose: Int) -> Int {
+            min(info.frames - 1, max(0, Int(Double(pose) * Double(info.frames) / Double(Self.count))))
+        }
         if action == .walk {
+            // Cropped textures for these 51 frames measure ~15 MB at 60 fps.
             let cache = NSCache<NSNumber, CachedTextureFrame>()
-            cache.totalCostLimit = (effectiveFPS > 30 ? 48 : 18) * 1024 * 1024
+            cache.totalCostLimit = (effectiveFPS > 30 ? 24 : 12) * 1024 * 1024
             textures = cache
-            let lo = min(info.frames - 1, max(0, Int(25.0 * Double(info.frames) / Double(Self.count))))
-            let hi = min(info.frames - 1, max(lo, Int(40.0 * Double(info.frames) / Double(Self.count))))
-            cachedRange = lo...hi
+            let lo = poseSample(WalkPlayback.stridePoses.lowerBound)
+            cachedRange = lo...max(lo, poseSample(WalkPlayback.stridePoses.upperBound))
+            cachedRangeExit = poseSample(53)
         } else if action == .wake {
+            // Cropped textures for these 91 frames measure ~19 MB at 60 fps.
             let cache = NSCache<NSNumber, CachedTextureFrame>()
-            cache.totalCostLimit = (effectiveFPS > 30 ? 56 : 24) * 1024 * 1024
+            cache.totalCostLimit = (effectiveFPS > 30 ? 32 : 16) * 1024 * 1024
             textures = cache
-            let lo = min(info.frames - 1, max(0, Int(35.0 * Double(info.frames) / Double(Self.count))))
-            let hi = min(info.frames - 1, max(lo, Int(54.0 * Double(info.frames) / Double(Self.count))))
+            let lo = poseSample(36)
+            let hi = max(lo, poseSample(54))
             cachedRange = lo...hi
+            cachedRangeExit = hi + 1 < info.frames ? hi + 1 : nil
         } else {
             textures = nil
             cachedRange = nil
+            cachedRangeExit = nil
         }
     }
 
@@ -844,14 +808,23 @@ final class Clip {
         prefetcher.stop()
         metalPrefetcher.stop()
         prewarmTask?.cancel()
+        metalWarm?.cancel()
+    }
+
+    private func movieTrack() -> (movie: AVMovie, track: AVAssetTrack)? {
+        if let loadedTrack { return loadedTrack }
+        let movie = AVMovie(url: url, options: nil)
+        guard let track = movie.tracks.first(where: { $0.mediaType == .video }) else { return nil }
+        loadedTrack = (movie, track)
+        return loadedTrack
     }
 
     func prefetchStart() {
-        prefetcher.prefetchAhead(from: 0, loop: loopsForward)
+        prefetcher.prefetch(after: -1, stride: 1)
     }
 
     func prefetchMetalStart() {
-        metalPrefetcher.prefetchAhead(from: 0, loop: loopsForward)
+        metalPrefetcher.prefetch(after: -1, stride: 1)
     }
 
     func stopStreaming() {
@@ -862,6 +835,12 @@ final class Clip {
         lastFrameData = nil
         lastMetalBuffer = nil
         lastMetalSample = -1
+        lastMetalRequest = nil
+        lastSpriteRequest = nil
+        metalStride = 1
+        spriteStride = 1
+        metalMissSince = nil
+        metalExitPrimed = false
     }
 
     private func releaseMetalDecoder() {
@@ -871,59 +850,118 @@ final class Clip {
         metalReaderLastSample = -1
     }
 
-    /// Decodes `cachedRange` (e.g. `wake` perched breathing pendulum or `walk` stride loop) in a single
-    /// sequential forward pass (~15 ms, ~17–21 MB) so backward/looping frames never trigger full-GOP HEVC re-seeks.
-    private func warmMetalCachedRange() {
-        guard let cachedRange, metalCache.isEmpty else { return }
-        guard let next = try? AVAssetReader(asset: movie) else { return }
-        let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferMetalCompatibilityKey as String: true
-        ])
-        guard next.canAdd(stream) else { return }
-        next.add(stream)
-        next.timeRange = CMTimeRange(
-            start: CMTime(value: Int64(cachedRange.lowerBound), timescale: Int32(clipFPS)),
-            duration: CMTime(value: Int64(cachedRange.count + 2), timescale: Int32(clipFPS))
-        )
-        guard next.startReading() else { return }
-        defer { next.cancelReading() }
-        while let sb = stream.copyNextSampleBuffer() {
-            let idx = Int((sb.presentationTimeStamp.seconds * Double(clipFPS)).rounded())
-            if idx > cachedRange.upperBound { break }
-            if cachedRange.contains(idx), let pb = sb.imageBuffer {
-                metalCache[idx] = pb
+    /// Decodes `cachedRange` (walk stride loop / wake perch breathing) in one sequential pass on a background
+    /// queue, keeping tight alpha crops so looping and backward (pendulum) playback never re-seeks the HEVC
+    /// stream. Until it lands, playback streams from the lookahead decoder. Call as soon as a walk/perch is planned.
+    func warmMetalCache() {
+        guard let cachedRange, metalCache.isEmpty, metalWarm == nil, !metalWarmFailed else { return }
+        let flag = CancelFlag()
+        metalWarm = flag
+        let url = self.url, fps = clipFPS, cropCache = self.cropCache
+        let budget = Self.metalCacheByteBudget
+        Self.warmQueue.async { [weak self] in
+            let frames = Self.decodeCroppedRange(url: url, fps: fps, range: cachedRange, byteBudget: budget,
+                                                 cropCache: cropCache, cancelled: flag)
+            Task { @MainActor [weak self] in
+                guard let self, self.metalWarm === flag else { return }
+                self.metalWarm = nil
+                guard !flag.isCancelled else { return }
+                guard !frames.isEmpty else {
+                    self.metalWarmFailed = true
+                    return
+                }
+                self.metalCache = frames
+                self.metalCacheBytes = frames.values.reduce(0) { $0 + $1.byteCount }
             }
         }
     }
 
-    /// Zero-copy Metal pixel buffer fetch (no CPU lock, no crop scan, no `memcpy`).
-    func metalPixelBuffer(sample index: Int) -> CVPixelBuffer? {
+    private nonisolated static func decodeCroppedRange(
+        url: URL, fps: Int, range: ClosedRange<Int>, byteBudget: Int, cropCache: CropCache, cancelled: CancelFlag
+    ) -> [Int: MetalFrameBuffer] {
+        let movie = AVMovie(url: url, options: nil)
+        guard let track = movie.tracks.first(where: { $0.mediaType == .video }),
+              let reader = try? AVAssetReader(asset: movie) else { return [:] }
+        let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ])
+        guard reader.canAdd(stream) else { return [:] }
+        reader.add(stream)
+        reader.timeRange = CMTimeRange(
+            start: CMTime(value: Int64(range.lowerBound), timescale: Int32(fps)),
+            duration: CMTime(value: Int64(range.count + 2), timescale: Int32(fps))
+        )
+        guard reader.startReading() else { return [:] }
+        defer { reader.cancelReading() }
+        var frames: [Int: MetalFrameBuffer] = [:]
+        var bytes = 0
+        while !cancelled.isCancelled, let sb = stream.copyNextSampleBuffer() {
+            let idx = Int((sb.presentationTimeStamp.seconds * Double(fps)).rounded())
+            if idx > range.upperBound { break }
+            guard range.contains(idx), frames[idx] == nil, let pb = sb.imageBuffer,
+                  let cropped = MetalFrameBuffer.croppedCopy(of: pb, sample: idx, cropCache: cropCache) else { continue }
+            guard bytes + cropped.byteCount <= byteBudget else { break }
+            bytes += cropped.byteCount
+            frames[idx] = cropped
+        }
+        return cancelled.isCancelled ? [:] : frames
+    }
+
+    private func showMetal(_ frame: MetalFrameBuffer, for index: Int) -> MetalFrame {
+        lastMetalSample = index
+        lastMetalBuffer = frame
+        metalMissSince = nil
+        return MetalFrame(buffer: frame.buffer, canvasRect: cropCanvasRect(frame.crop, fullWidth: frame.fullWidth,
+                                                                            fullHeight: frame.fullHeight, within: frameInCanvas))
+    }
+
+    /// The frame most recently returned by `metalFrame(sample:)`, for redrawing it under a new transform.
+    var lastMetalFrame: MetalFrame? {
+        guard let lastMetalBuffer else { return nil }
+        return MetalFrame(buffer: lastMetalBuffer.buffer, canvasRect: cropCanvasRect(
+            lastMetalBuffer.crop, fullWidth: lastMetalBuffer.fullWidth, fullHeight: lastMetalBuffer.fullHeight, within: frameInCanvas))
+    }
+
+    /// Zero-copy Metal frame fetch that never decodes on the main thread in steady state.
+    ///
+    /// Returns `nil` when the background decoder has not produced a frame near `index` yet; callers keep
+    /// the previous frame on screen (and hold the clip clock while a new clip's first frame is pending).
+    /// Only if the decoder delivers nothing for `streamWatchdog` seconds does it fall back to a synchronous decode.
+    func metalFrame(sample index: Int) -> MetalFrame? {
+        if lastMetalSample == index, lastMetalBuffer != nil, let frame = lastMetalFrame { return frame }
+        metalStride = lookahead.stride(previous: lastMetalRequest, current: index, estimate: metalStride)
+        lastMetalRequest = index
         if let cached = metalCache[index] {
-            lastMetalSample = index
-            lastMetalBuffer = cached
-            return cached
-        }
-        if let cachedRange, cachedRange.contains(index) {
-            warmMetalCachedRange()
-            if let cached = metalCache[index] {
-                lastMetalSample = index
-                lastMetalBuffer = cached
-                return cached
+            if !metalExitPrimed, let exit = cachedRangeExit {
+                // Have the stream ready where playback leaves the loop (walk stopping poses / rising off the perch).
+                metalExitPrimed = true
+                metalPrefetcher.prefetch(after: exit - 1, stride: metalStride)
             }
+            return showMetal(cached, for: index)
         }
-        if lastMetalSample == index, let lastMetalBuffer {
-            return lastMetalBuffer
+        if let cachedRange, cachedRange.contains(index) { warmMetalCache() }
+        if let box = metalPrefetcher.take(near: index, tolerance: PlaybackLookahead.tolerance(stride: metalStride)) {
+            metalExitPrimed = false
+            metalPrefetcher.prefetch(after: index, stride: metalStride)
+            return showMetal(MetalFrameBuffer(fullFrame: box.buffer), for: index)
         }
-        if let prefetched = metalPrefetcher.take(sample: index) {
-            lastMetalSample = index
-            lastMetalBuffer = prefetched
-            metalPrefetcher.prefetchAhead(from: index + 1, loop: loopsForward)
-            return prefetched
+        // Retarget the lookahead so `index` itself is decoded next, then keep the last frame on screen.
+        metalPrefetcher.prefetch(after: index - metalStride, stride: metalStride)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let since = metalMissSince else {
+            metalMissSince = now
+            return nil
         }
+        guard now - since >= Self.streamWatchdog else { return nil }
+        guard let pb = decodeMetalSynchronously(index) else { return nil }
+        return showMetal(MetalFrameBuffer(fullFrame: pb), for: index)
+    }
+
+    private func decodeMetalSynchronously(_ index: Int) -> CVPixelBuffer? {
         if metalOutput == nil || index <= metalReaderLastSample || index > metalReaderLastSample + 6 {
             releaseMetalDecoder()
-            guard let next = try? AVAssetReader(asset: movie) else { return nil }
+            guard let (movie, track) = movieTrack(), let next = try? AVAssetReader(asset: movie) else { return nil }
             let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferMetalCompatibilityKey as String: true
@@ -939,11 +977,7 @@ final class Clip {
         while let sb = metalOutput?.copyNextSampleBuffer() {
             metalReaderLastSample = Int((sb.presentationTimeStamp.seconds * Double(clipFPS)).rounded())
             guard metalReaderLastSample >= index else { continue }
-            guard let pb = sb.imageBuffer else { return nil }
-            lastMetalSample = index
-            lastMetalBuffer = pb
-            metalPrefetcher.prefetchAhead(from: index + 1, loop: loopsForward)
-            return pb
+            return sb.imageBuffer
         }
         releaseMetalDecoder()
         return nil
@@ -953,9 +987,13 @@ final class Clip {
     func evictCache() {
         prewarmTask?.cancel()
         prewarmTask = nil
+        metalWarm?.cancel()
+        metalWarm = nil
+        metalWarmFailed = false
         textures?.removeAllObjects()
         cachedSamples.removeAll(keepingCapacity: false)
         metalCache.removeAll(keepingCapacity: false)
+        metalCacheBytes = 0
         masks.removeAll(keepingCapacity: false)
         silhouettes.removeAll(keepingCapacity: false)
     }
@@ -982,13 +1020,13 @@ final class Clip {
 
     private func decodeFrame(_ index: Int, cleanCPU: Bool = false) -> DecodedFrame? {
         if !cleanCPU, let lastFrameData, lastFrameData.sample == index { return lastFrameData }
-        if !cleanCPU, let prefetched = prefetcher.take(sample: index) {
+        if !cleanCPU, let prefetched = prefetcher.take(near: index, tolerance: 0) {
             lastFrameData = prefetched
             return prefetched
         }
         if output == nil || index <= lastSample || index > lastSample + 6 {
             reader?.cancelReading()
-            guard let next = try? AVAssetReader(asset: movie) else { return nil }
+            guard let (movie, track) = movieTrack(), let next = try? AVAssetReader(asset: movie) else { return nil }
             let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
             ])
@@ -1012,6 +1050,12 @@ final class Clip {
         releaseDecoder()
         lastFrameData = nil
         return nil
+    }
+
+    /// Tracks the SpriteKit playback stride so the CPU lookahead prefetches the samples that will be requested.
+    private func noteSpriteRequest(_ sample: Int) {
+        spriteStride = lookahead.stride(previous: lastSpriteRequest, current: sample, estimate: spriteStride)
+        lastSpriteRequest = sample
     }
 
     private func makeCGImage(from decoded: DecodedFrame) -> CGImage? {
@@ -1048,6 +1092,7 @@ final class Clip {
     func texture(sample: Int) -> SKTexture? {
         let key = NSNumber(value: sample)
         if let entry = textures?.object(forKey: key) { return entry.texture }
+        noteSpriteRequest(sample)
         guard let decoded = decodeFrame(sample) else { return nil }
         let texture = SKTexture(data: decoded.makeDataCopy(), size: CGSize(width: decoded.cropWidth, height: decoded.cropHeight), flipped: false)
         texture.filteringMode = .linear
@@ -1059,7 +1104,7 @@ final class Clip {
                 releaseDecoder()
             }
         } else {
-            prefetcher.prefetchAhead(from: sample + 1, loop: loopsForward)
+            prefetcher.prefetch(after: sample, stride: spriteStride)
         }
         return texture
     }
@@ -1071,6 +1116,7 @@ final class Clip {
         if let cached = textures?.object(forKey: key) {
             return (cached.texture, cached.canvasRect)
         }
+        noteSpriteRequest(sample)
         guard let decoded = decodeFrame(sample) else { return nil }
         let rect = decoded.canvasRect(within: frameInCanvas)
         if let textures, let cachedRange, cachedRange.contains(sample) {
@@ -1091,7 +1137,7 @@ final class Clip {
             guard let dstPtr, length >= decoded.byteCount else { return }
             memcpy(dstPtr, decoded.baseAddress, decoded.byteCount)
         }
-        prefetcher.prefetchAhead(from: sample + 1, loop: loopsForward)
+        prefetcher.prefetch(after: sample, stride: spriteStride)
         return (mutable, rect)
     }
 
@@ -1107,9 +1153,14 @@ final class Clip {
         let fps = clipFPS
         let movieURL = url
         let baseFrameInCanvas = frameInCanvas
+        prewarmGeneration &+= 1
+        let generation = prewarmGeneration
         prewarmTask = Task.detached(priority: .utility) { [weak self] in
             defer {
-                Task { @MainActor [weak self] in self?.prewarmTask = nil }
+                // Only clear our own handle: a newer prewarm may have replaced it after `evictCache()`.
+                Task { @MainActor [weak self] in
+                    if let self, self.prewarmGeneration == generation { self.prewarmTask = nil }
+                }
             }
             let asset = AVURLAsset(url: movieURL)
             guard let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -1137,7 +1188,8 @@ final class Clip {
             guard !Task.isCancelled else { return }
             let results = decoded
             await MainActor.run { [weak self] in
-                guard let self, let cache = self.textures, self.prewarmTask?.isCancelled != true else { return }
+                guard let self, let cache = self.textures, self.prewarmGeneration == generation,
+                      self.prewarmTask?.isCancelled != true else { return }
                 for frame in results {
                     let key = NSNumber(value: frame.sample)
                     if cache.object(forKey: key) == nil {
@@ -1155,65 +1207,10 @@ final class Clip {
         }
     }
 
-    /// Builds the 96x56 hit-test alpha mask directly from the cropped top-down 32BGRA buffer.
-    private func buildMask(_ decoded: DecodedFrame, bucket: Int) {
-        let mw = Self.maskWidth, mh = Self.maskHeight
-        let canvasW = Double(Self.canvas.width), canvasH = Double(Self.canvas.height)
-        let frameLeft = Double(Int(Self.canvas.width) - info.width) / 2.0
-        let frameTop = Double(info.top)
-        let frameW = Double(info.width)
-        let frameH = Double(info.height)
-        let srcW = decoded.fullWidth, srcH = decoded.fullHeight
-        let scaleX = Double(srcW) / frameW
-        let scaleY = Double(srcH) / frameH
-        let cropX = decoded.cropX, cropY = decoded.cropY
-        let cropW = decoded.cropWidth, cropH = decoded.cropHeight
-        var mask = [UInt8](repeating: 0, count: mw * mh)
-        let src = decoded.baseAddress.assumingMemoryBound(to: UInt8.self)
-        mask.withUnsafeMutableBufferPointer { dst in
-            var outIdx = 0
-            for my in 0..<mh {
-                let cy = (Double(my) + 0.5) * canvasH / Double(mh)
-                let fy = cy - frameTop
-                if fy < 0 || fy >= frameH {
-                    outIdx += mw
-                    continue
-                }
-                let sy = min(srcH - 1, max(0, Int(fy * scaleY)))
-                let cyRel = sy - cropY
-                if cyRel < 0 || cyRel >= cropH {
-                    outIdx += mw
-                    continue
-                }
-                let rowOffset = cyRel * cropW * 4
-                for mx in 0..<mw {
-                    let cx = (Double(mx) + 0.5) * canvasW / Double(mw)
-                    let fx = cx - frameLeft
-                    if fx >= 0 && fx < frameW {
-                        let sx = min(srcW - 1, max(0, Int(fx * scaleX)))
-                        let cxRel = sx - cropX
-                        if cxRel >= 0 && cxRel < cropW {
-                            dst[outIdx] = src[rowOffset + cxRel * 4 + 3]
-                        }
-                    }
-                    outIdx += 1
-                }
-            }
-        }
-        masks[bucket] = mask
-    }
-
-    /// Builds the 96x56 hit-test alpha mask directly from an already-decoded Metal `CVPixelBuffer`
-    /// without spinning up a second CPU `AVAssetReader` or copying frame pixels.
-    private func buildMask(from buffer: CVPixelBuffer, bucket: Int) {
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
-        let srcW = CVPixelBufferGetWidth(buffer)
-        let srcH = CVPixelBufferGetHeight(buffer)
-        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
-        guard srcW > 0, srcH > 0, rowBytes >= srcW * 4 else { return }
-
+    /// Builds the 96x56 hit-test alpha mask from a top-down 32BGRA buffer holding `crop` of a
+    /// `fullWidth`x`fullHeight` movie frame (CPU-decoded crops, streamed Metal frames and cropped warm-cache frames).
+    private func buildMask(base: UnsafeRawPointer, rowBytes: Int, fullWidth srcW: Int, fullHeight srcH: Int, crop: CropBox, bucket: Int) {
+        guard srcW > 0, srcH > 0, crop.w > 0, crop.h > 0, rowBytes >= crop.w * 4 else { return }
         let mw = Self.maskWidth, mh = Self.maskHeight
         let canvasW = Double(Self.canvas.width), canvasH = Double(Self.canvas.height)
         let frameLeft = Double(Int(Self.canvas.width) - info.width) / 2.0
@@ -1234,13 +1231,21 @@ final class Clip {
                     continue
                 }
                 let sy = min(srcH - 1, max(0, Int(fy * scaleY)))
-                let rowOffset = sy * rowBytes
+                let cyRel = sy - crop.y
+                if cyRel < 0 || cyRel >= crop.h {
+                    outIdx += mw
+                    continue
+                }
+                let rowOffset = cyRel * rowBytes
                 for mx in 0..<mw {
                     let cx = (Double(mx) + 0.5) * canvasW / Double(mw)
                     let fx = cx - frameLeft
                     if fx >= 0 && fx < frameW {
                         let sx = min(srcW - 1, max(0, Int(fx * scaleX)))
-                        dst[outIdx] = src[rowOffset + sx * 4 + 3]
+                        let cxRel = sx - crop.x
+                        if cxRel >= 0 && cxRel < crop.w {
+                            dst[outIdx] = src[rowOffset + cxRel * 4 + 3]
+                        }
                     }
                     outIdx += 1
                 }
@@ -1249,11 +1254,27 @@ final class Clip {
         masks[bucket] = mask
     }
 
+    private func buildMask(_ decoded: DecodedFrame, bucket: Int) {
+        buildMask(base: decoded.baseAddress, rowBytes: decoded.cropWidth * 4, fullWidth: decoded.fullWidth, fullHeight: decoded.fullHeight,
+                  crop: CropBox(x: decoded.cropX, y: decoded.cropY, w: decoded.cropWidth, h: decoded.cropHeight), bucket: bucket)
+    }
+
+    /// Reads the mask straight from an already-decoded Metal buffer without a second CPU `AVAssetReader`.
+    private func buildMask(_ frame: MetalFrameBuffer, bucket: Int) {
+        let buffer = frame.buffer
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer),
+              CVPixelBufferGetWidth(buffer) >= frame.crop.w, CVPixelBufferGetHeight(buffer) >= frame.crop.h else { return }
+        buildMask(base: base, rowBytes: CVPixelBufferGetBytesPerRow(buffer), fullWidth: frame.fullWidth, fullHeight: frame.fullHeight,
+                  crop: frame.crop, bucket: bucket)
+    }
+
     private func mask(for sample: Int) -> [UInt8]? {
         let bucket = clipFPS >= 48 ? (sample / 2) : sample
         if let cached = masks[bucket] { return cached }
-        if let pb = (lastMetalSample == sample ? lastMetalBuffer : nil) ?? metalCache[sample] {
-            buildMask(from: pb, bucket: bucket)
+        if let frame = (lastMetalSample == sample ? lastMetalBuffer : nil) ?? metalCache[sample] {
+            buildMask(frame, bucket: bucket)
         } else if let raw = decodeFrame(sample) {
             buildMask(raw, bucket: bucket)
         }

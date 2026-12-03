@@ -1,0 +1,88 @@
+import Foundation
+import Testing
+@testable import DeskPetCore
+
+@Suite("Playback Lookahead")
+struct PlaybackLookaheadTests {
+    private let looping = PlaybackLookahead(sampleCount: 601, loop: true)
+    private let oneShot = PlaybackLookahead(sampleCount: 601, loop: false)
+
+    @Test func strideFollowsLowRatePlayback() {
+        // 60 fps clip on a 12 Hz (sleep) display link advances 5 samples per tick, 15 at 4 Hz.
+        #expect(looping.stride(previous: 100, current: 105, estimate: 1) == 5)
+        #expect(looping.stride(previous: 100, current: 115, estimate: 5) == 15)
+        // Loop wrap still counts forward.
+        #expect(looping.stride(previous: 598, current: 2, estimate: 1) == 5)
+        // Repeated samples, backward jumps (walk stride loop), seeks and the first request keep the estimate.
+        #expect(looping.stride(previous: 100, current: 100, estimate: 5) == 5)
+        #expect(oneShot.stride(previous: 185, current: 135, estimate: 2) == 2)
+        #expect(oneShot.stride(previous: 0, current: 300, estimate: 1) == 1)
+        #expect(oneShot.stride(previous: nil, current: 40, estimate: 3) == 3)
+        #expect(oneShot.stride(previous: nil, current: 40, estimate: 0) == 1)
+    }
+
+    @Test func targetsAreStrideSpacedAndRespectClipEnds() {
+        #expect(looping.targets(after: 100, stride: 1) == [101, 102, 103, 104])
+        #expect(looping.targets(after: 100, stride: 5) == [105, 110, 115, 120])
+        #expect(looping.targets(after: 590, stride: 5) == [595, 600, 4, 9]) // 601 samples: 0...600
+        #expect(oneShot.targets(after: 590, stride: 5) == [595, 600])
+        #expect(oneShot.targets(after: -1, stride: 1) == [0, 1, 2, 3])
+        #expect(oneShot.targets(after: 600, stride: 1).isEmpty)
+        // Strides are clamped to the tracked range.
+        #expect(looping.targets(after: 0, stride: 500) == [60, 120, 180, 240])
+    }
+
+    @Test func lowRateTicksHitThePrefetchedWindow() {
+        // Simulate the main-thread loop: every tick requests `index`, takes the nearest buffered sample and
+        // replans after it. With a 5-sample stride every request after the first is served from the buffer.
+        var buffer = Set<Int>()
+        var estimate = 1
+        var previous: Int?
+        var misses = 0
+        for tick in 0..<240 { // crosses the 601-sample loop wrap
+            let index = (tick * 5) % 601
+            estimate = looping.stride(previous: previous, current: index, estimate: estimate)
+            previous = index
+            if let hit = looping.nearest(to: index, in: buffer, tolerance: PlaybackLookahead.tolerance(stride: estimate)) {
+                buffer.remove(hit)
+            } else {
+                misses += 1
+            }
+            buffer = buffer.filter { looping.isAhead($0, of: index, stride: estimate) }
+            buffer.formUnion(looping.targets(after: index, stride: estimate)) // background decoder keeps up
+        }
+        #expect(misses == 1) // only the cold first request
+    }
+
+    @Test func nearestPrefersExactThenEarlierWithinTolerance() {
+        #expect(looping.nearest(to: 10, in: [9, 10, 11], tolerance: 1) == 10)
+        #expect(looping.nearest(to: 10, in: [9, 11], tolerance: 1) == 9)
+        #expect(looping.nearest(to: 10, in: [11, 13], tolerance: 1) == 11)
+        #expect(looping.nearest(to: 10, in: [12], tolerance: 1) == nil)
+        #expect(looping.nearest(to: 0, in: [600], tolerance: 1) == 600)
+        #expect(oneShot.nearest(to: 0, in: [600], tolerance: 1) == nil)
+        #expect(oneShot.nearest(to: 7, in: [7], tolerance: 0) == 7)
+        #expect(oneShot.nearest(to: 7, in: [8], tolerance: 0) == nil)
+        #expect(PlaybackLookahead.tolerance(stride: 1) == 1)
+        #expect(PlaybackLookahead.tolerance(stride: 5) == 2)
+        #expect(PlaybackLookahead.tolerance(stride: 15) == 7)
+    }
+
+    @Test func windowRetentionAndSequentialReader() {
+        #expect(looping.isAhead(105, of: 100, stride: 5))
+        #expect(looping.isAhead(122, of: 100, stride: 5))
+        #expect(!looping.isAhead(123, of: 100, stride: 5))
+        #expect(!looping.isAhead(100, of: 100, stride: 5))
+        #expect(!looping.isAhead(95, of: 100, stride: 5))
+        #expect(looping.isAhead(3, of: 598, stride: 5))
+        #expect(!oneShot.isAhead(3, of: 598, stride: 5))
+
+        // The reader decodes forward through small gaps and only reopens for backward jumps and long seeks.
+        #expect(PlaybackLookahead.needsReopen(lastDecoded: nil, target: 0))
+        #expect(!PlaybackLookahead.needsReopen(lastDecoded: 100, target: 115))
+        #expect(!PlaybackLookahead.needsReopen(lastDecoded: 100, target: 100 + PlaybackLookahead.maxForwardGap))
+        #expect(PlaybackLookahead.needsReopen(lastDecoded: 100, target: 101 + PlaybackLookahead.maxForwardGap))
+        #expect(PlaybackLookahead.needsReopen(lastDecoded: 100, target: 100))
+        #expect(PlaybackLookahead.needsReopen(lastDecoded: 600, target: 3))
+    }
+}

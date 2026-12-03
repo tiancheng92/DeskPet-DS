@@ -60,6 +60,7 @@ extension Pet {
         guard let clip = loadClip(action) else { return }
         if metalView != nil { clip.prefetchMetalStart() } else { clip.prefetchStart() }
         activeReaction = (action, clip, now, false)
+        if metalView != nil { firstFrameHold = (ObjectIdentifier(clip), now) }
     }
 
     func preview(_ action: Activity) {
@@ -113,11 +114,15 @@ extension Pet {
                     idleEvictDeadline = nil
                     if metalView == nil {
                         walkClip.prewarm(samples: walkClip.sample(forPose: 27)...walkClip.sample(forPose: 37))
+                    } else {
+                        walkClip.warmMetalCache()
                     }
                 } else if currentClip === wakeClip && watchPose {
                     idleEvictDeadline = nil
                     if metalView == nil {
                         wakeClip.prewarm(samples: wakeClip.sample(forPose: 36)...wakeClip.sample(forPose: 54))
+                    } else {
+                        wakeClip.warmMetalCache()
                     }
                 } else if action == .idle && !watchPose && perchState.target == nil {
                     // Defer walk/wake cache eviction by 30s of continuous idle so back-to-back walks hit warm cache with 0ms stutter.
@@ -256,7 +261,10 @@ extension Pet {
         }
         sprite.xScale = mirrored ? -1 : 1
         lastFrame = -1
-        // Reset clock after cold first-frame decode so slow disk/HEVC open never skips opening frames of ANY animation.
+        // Metal: the clip clock is held until the first frame (decoded off-main) is on screen; see `tick(at:)`.
+        if metalView != nil { firstFrameHold = (ObjectIdentifier(currentClip), started) }
+        // SpriteKit decodes the first frame synchronously: reset the clock after a slow cold decode so opening
+        // frames are never skipped.
         let before = started
         tick()
         let nowAfter = ProcessInfo.processInfo.systemUptime

@@ -15,6 +15,9 @@ extension Pet {
         var chatWasVisible = false
         var waitForPointerExit = false
         var idleSince: Double?
+        /// Fully tucked, not hovered and not (about to be) waving: only the static tuck pose is on screen,
+        /// so the frame-rate policy drops to a slow poll (`PetFrameRatePolicy.peekTuckedMotionFPS`).
+        var tuckedIdle = false
         var exit: (time: Double, hidden: Double, x: CGFloat, from: CGPoint)?
     }
 
@@ -39,6 +42,7 @@ extension Pet {
         guard let screen else {
             if case .peeking(var visit) = mode, visit.exit == nil {
                 visit.exit = (now, visit.hidden, sprite.position.x, panel.frame.origin)
+                visit.tuckedIdle = false
                 mode = .peeking(visit)
             }
             return
@@ -142,11 +146,13 @@ extension Pet {
         visit.lastTick = now
         if visit.hidden == 0 && (visit.exit != nil || easedArrival == 1) { if visit.idleSince == nil { visit.idleSince = now } }
         else { visit.idleSince = nil }
+        let beat = CornerPeek.waveBeat(sinceSettled: now - visit.start - duration - 0.28)
+        visit.tuckedIdle = visit.exit == nil && visit.hidden == 1 && now >= visit.hoverUntil
+            && (reduceMotionEnabled || !CornerPeek.isWaving(beat: beat))
         mode = .peeking(visit)
         sprite.xScale = 1
         sprite.yScale = 1
         sprite.position = CGPoint(x: x, y: size.height / 2)
-        let beat = CornerPeek.waveBeat(sinceSettled: now - visit.start - duration - 0.28)
         if visit.hidden == 1 && now >= visit.hoverUntil && !reduceMotionEnabled, let wave = CornerPeek.mittenPoseIndex(beat: beat) {
             let pose = Self.mittenPoses[wave]
             if sprite.warpGeometry !== pose { sprite.warpGeometry = pose }
