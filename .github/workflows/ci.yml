@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version
+      - name: Resolve packages
+        run: swift package resolve
+      - name: Build (no warnings in project sources)
+        run: |
+          swift build --disable-automatic-resolution 2>&1 | tee build.log
+          if grep -E "/Sources/.*: warning:" build.log; then
+            echo "::error::Project sources must build without warnings"
+            exit 1
+          fi
+      - name: Unit tests
+        run: make unit-test

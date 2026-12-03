@@ -11,7 +11,7 @@ MOVIES := $(wildcard Art/Movies/*.mov) Art/Movies/catalog.json
 FONT := Resources/Fonts/上首软糖体.ttf
 ART := Art/DeepSeekTemplate.svg
 
-.PHONY: build run test unit-test FORCE
+.PHONY: build run test unit-test clean FORCE
 build: $(APP)/Contents/_CodeSignature/CodeResources
 
 $(SIGNER): FORCE
@@ -62,3 +62,6 @@ test:
 	swift test --disable-automatic-resolution --enable-swift-testing --disable-xctest $(TESTING_FLAGS) $(SWIFT_FLAGS)
 	$(MAKE) APP="$(TEST_APP)" PRODUCT=DeskPetSelfTest BUILD_CONFIG=debug SIGNING_IDENTITY=- SWIFT_FLAGS="$(SWIFT_FLAGS)" build
 	$(TEST_APP)/Contents/MacOS/DeskPet --self-test
+
+clean:
+	rm -rf build .build

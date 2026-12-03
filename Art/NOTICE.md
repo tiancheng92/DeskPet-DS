@@ -4,7 +4,7 @@
 
 本版本收录 [PC2005-cloud/dsh-pet 的完整 WebM 目录](https://github.com/PC2005-cloud/dsh-pet/tree/cd6e10dc818bf162c3e5c9907355fe1fdc3e82c1/dsh-pet/assets/webm)，共 115 段。114 段来自[上游 macOS 透明 HEVC MOV 发布包](https://github.com/PC2005-cloud/dsh-pet/releases/tag/assets-mov)（归档 SHA-256 为 `3e6be25298d0abbcc6e38e910d2d1726a4787c1f6c189c60cd17fa88abb4e21d`）。「碰撞回应-眩晕扶额」从上述版本的透明 WebM 使用[上游编码器](https://github.com/PC2005-cloud/dsh-pet/blob/cd6e10dc818bf162c3e5c9907355fe1fdc3e82c1/scripts/hevc_alpha_encoder.swift)转码。
 
-应用随包播放 640 × 360、24 帧/秒的透明 MOV。动作目录保存各片段的帧数、显示比例和脚底位置；睡眠的开始、循环和起身共用相同的定位。衍生素材沿用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans)，仅限非商业用途。公开展示或分发须保留署名和[上游项目链接](https://github.com/PC2005-cloud/dsh-pet)。
+应用随包播放 640 × 360、60 帧/秒的透明 MOV（由上游 24 帧/秒素材经 `Scripts/interpolate-mov.swift` 本地插帧并重新编码）。动作目录保存各片段的帧数、显示比例和脚底位置；睡眠的开始、循环和起身共用相同的定位。衍生素材沿用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans)，仅限非商业用途。公开展示或分发须保留署名和[上游项目链接](https://github.com/PC2005-cloud/dsh-pet)。
 
 「蓝色大肥鱼」应用图标由 ImageGen 参照上述角色素材绘制，沿用相同的 CC BY-NC-SA 4.0 署名与许可。
 
