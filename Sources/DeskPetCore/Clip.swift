@@ -1,0 +1,1295 @@
+import AppKit
+import AVFoundation
+import os
+import SpriteKit
+
+private struct RawFrameBuffer: @unchecked Sendable {
+    let ptr: UnsafeMutableRawPointer
+}
+
+/// Lock-protected pool of 16-byte-aligned BGRA frame buffers keyed by byteCount
+/// so 24fps streaming performs zero heap allocations / `bzero` churn in steady state.
+private final class RGBABufferPool: @unchecked Sendable {
+    static let shared = RGBABufferPool()
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var buckets: [Int: [RawFrameBuffer]] = [:]
+        var totalCount = 0
+    }
+
+    func acquire(byteCount: Int) -> UnsafeMutableRawPointer {
+        if let reused = lock.withLock({ state -> RawFrameBuffer? in
+            guard var list = state.buckets[byteCount], let buf = list.popLast() else { return nil }
+            state.totalCount -= 1
+            if list.isEmpty { state.buckets.removeValue(forKey: byteCount) }
+            else { state.buckets[byteCount] = list }
+            return buf
+        }) {
+            return reused.ptr
+        }
+        return UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+    }
+
+    func release(_ ptr: UnsafeMutableRawPointer, byteCount: Int) {
+        let buf = RawFrameBuffer(ptr: ptr)
+        let (evicted, shouldDeallocate): ([RawFrameBuffer], Bool) = lock.withLock { state in
+            var evicted: [RawFrameBuffer] = []
+            if state.totalCount >= 8 {
+                if let mismatchKey = state.buckets.keys.first(where: { $0 != byteCount }),
+                   let list = state.buckets.removeValue(forKey: mismatchKey) {
+                    state.totalCount -= list.count
+                    evicted = list
+                }
+            }
+            if state.totalCount < 8 {
+                state.buckets[byteCount, default: []].append(buf)
+                state.totalCount += 1
+                return (evicted, false)
+            }
+            return (evicted, true)
+        }
+        for old in evicted { old.ptr.deallocate() }
+        if shouldDeallocate { ptr.deallocate() }
+    }
+
+    func purge() {
+        let all: [RawFrameBuffer] = lock.withLock { state in
+            let flat = state.buckets.values.flatMap { $0 }
+            state.buckets.removeAll(keepingCapacity: false)
+            state.totalCount = 0
+            return flat
+        }
+        for buf in all { buf.ptr.deallocate() }
+    }
+}
+
+/// Double-buffered ping-pong `SKMutableTexture` ring (up to 2 recent crop sizes × 2 slots)
+/// so CPU `memcpy` never stalls on a texture still being sampled by Metal on the GPU,
+/// and dynamic animations oscillating across a 32px crop boundary never reallocate Metal textures.
+@MainActor
+final class StreamTextureRing {
+    private struct Pair {
+        let size: CGSize
+        let textures: [SKMutableTexture]
+        var nextIndex: Int = 0
+    }
+
+    private var pairs: [Pair] = []
+    private let maxDistinctSizes = 2
+
+    func acquire(size: CGSize) -> SKMutableTexture {
+        if let idx = pairs.firstIndex(where: { $0.size == size }) {
+            let slot = pairs[idx].nextIndex
+            pairs[idx].nextIndex = (slot + 1) & 1
+            let tex = pairs[idx].textures[slot]
+            if idx != pairs.count - 1 {
+                let entry = pairs.remove(at: idx)
+                pairs.append(entry)
+            }
+            return tex
+        }
+        let makeTex = { () -> SKMutableTexture in
+            let t = SKMutableTexture(size: size)
+            t.filteringMode = .linear
+            t.usesMipmaps = false
+            return t
+        }
+        let pair = Pair(size: size, textures: [makeTex(), makeTex()], nextIndex: 1)
+        pairs.append(pair)
+        if pairs.count > maxDistinctSizes {
+            pairs.removeFirst()
+        }
+        return pair.textures[0]
+    }
+
+    func reset() {
+        pairs.removeAll(keepingCapacity: false)
+    }
+}
+
+/// Owns a pooled, 16-byte-aligned, top-down premultiplied 32BGRA cropped frame buffer.
+/// Automatically returns its memory to `RGBABufferPool` on deinit.
+private final class DecodedFrame: @unchecked Sendable {
+    let sample: Int
+    let fullWidth: Int
+    let fullHeight: Int
+    let cropX: Int
+    let cropY: Int
+    let cropWidth: Int
+    let cropHeight: Int
+    let byteCount: Int
+    let baseAddress: UnsafeMutableRawPointer
+
+    init(
+        sample: Int,
+        fullWidth: Int,
+        fullHeight: Int,
+        cropX: Int,
+        cropY: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        baseAddress: UnsafeMutableRawPointer,
+        byteCount: Int
+    ) {
+        self.sample = sample
+        self.fullWidth = fullWidth
+        self.fullHeight = fullHeight
+        self.cropX = cropX
+        self.cropY = cropY
+        self.cropWidth = cropWidth
+        self.cropHeight = cropHeight
+        self.baseAddress = baseAddress
+        self.byteCount = byteCount
+    }
+
+    deinit {
+        RGBABufferPool.shared.release(baseAddress, byteCount: byteCount)
+    }
+
+    func makeDataCopy() -> Data {
+        Data(bytes: baseAddress, count: byteCount)
+    }
+
+    func canvasRect(within frameInCanvas: CGRect) -> CGRect {
+        let sx = frameInCanvas.width / CGFloat(fullWidth)
+        let sy = frameInCanvas.height / CGFloat(fullHeight)
+        let minX = frameInCanvas.minX + CGFloat(cropX) * sx
+        let width = CGFloat(cropWidth) * sx
+        let maxY = frameInCanvas.maxY - CGFloat(cropY) * sy
+        let height = CGFloat(cropHeight) * sy
+        return CGRect(x: minX, y: maxY - height, width: width, height: height)
+    }
+}
+
+@inline(__always)
+private func cleanBGRAPixel(_ v: UInt32) -> UInt32 {
+    let a = v &>> 24
+    if a <= 15 { return 0 }
+    if a >= 253 { return v | 0xFF00_0000 }
+    let b = v & 0xFF
+    let g = (v &>> 8) & 0xFF
+    let r = (v &>> 16) & 0xFF
+    let cb = b > a ? a : b
+    let cg = g > a ? a : g
+    let cr = r > a ? a : r
+    return cb | (cg &<< 8) | (cr &<< 16) | (a &<< 24)
+}
+
+/// Finds the tight non-empty bounding box (alpha > 15) of a top-down 32BGRA frame using 2-row strided
+/// 4x64-bit (8-pixel) coarse scans plus exact edge refinement, pads by 4px for 2-texel shader safety,
+/// and rounds to 16px origin / 32px dimensions for stable texture reuse.
+func computeTightCrop(srcBase: UnsafeRawPointer, srcRowBytes: Int, width: Int, height: Int) -> (x: Int, y: Int, w: Int, h: Int) {
+    var minX = width
+    var maxX = -1
+    var minY = height
+    var maxY = -1
+    let pairs = width &>> 1
+    let maskHighNibble: UInt64 = 0xF000_0000_F000_0000
+
+    @inline(__always)
+    func scanRow(_ y: Int) -> Bool {
+        let rowPtr = srcBase.advanced(by: y &* srcRowBytes)
+        let row64 = rowPtr.assumingMemoryBound(to: UInt64.self)
+        var rowHit = false
+        var xPair = 0
+        while xPair &+ 3 < pairs {
+            if ((row64[xPair] | row64[xPair &+ 1] | row64[xPair &+ 2] | row64[xPair &+ 3]) & maskHighNibble) != 0 {
+                rowHit = true
+                break
+            }
+            xPair &+= 4
+        }
+        if !rowHit {
+            while xPair < pairs {
+                if (row64[xPair] & maskHighNibble) != 0 {
+                    rowHit = true
+                    break
+                }
+                xPair &+= 1
+            }
+            if !rowHit && (width & 1) != 0 {
+                let row32 = rowPtr.assumingMemoryBound(to: UInt32.self)
+                if (row32[width &- 1] &>> 24) > 15 { rowHit = true }
+            }
+        }
+        guard rowHit else { return false }
+        if y < minY { minY = y }
+        if y > maxY { maxY = y }
+
+        let row32 = rowPtr.assumingMemoryBound(to: UInt32.self)
+        var lx = 0
+        while lx < minX && (row32[lx] &>> 24) <= 15 { lx &+= 1 }
+        if lx < minX { minX = lx }
+
+        var rx = width &- 1
+        while rx > maxX && (row32[rx] &>> 24) <= 15 { rx &-= 1 }
+        if rx > maxX { maxX = rx }
+        return true
+    }
+
+    var y = 0
+    while y < height {
+        _ = scanRow(y)
+        y &+= 2
+    }
+    if maxX < minX && height > 1 {
+        // Fallback for 1px-tall shapes sitting exclusively on odd rows.
+        y = 1
+        while y < height {
+            _ = scanRow(y)
+            y &+= 2
+        }
+    } else if maxX >= minX {
+        if minY > 0 { _ = scanRow(minY - 1) }
+        if maxY + 1 < height { _ = scanRow(maxY + 1) }
+    }
+
+    guard maxX >= minX, maxY >= minY else {
+        return (0, 0, min(32, width), min(32, height))
+    }
+
+    let pad = 4
+    let rawX0 = max(0, minX - pad)
+    let rawY0 = max(0, minY - pad)
+    let rawX1 = min(width, maxX + 1 + pad)
+    let rawY1 = min(height, maxY + 1 + pad)
+
+    // Align origin down to 16px and round size up to 32px multiples so small motion keeps stable texture dimensions.
+    var cx = rawX0 & ~15
+    var cy = rawY0 & ~15
+    let cw = min(width, ((rawX1 - cx + 31) & ~31))
+    let ch = min(height, ((rawY1 - cy + 31) & ~31))
+    if cx + cw > width { cx = max(0, width - cw) }
+    if cy + ch > height { cy = max(0, height - ch) }
+    return (cx, cy, max(4, cw), max(4, ch))
+}
+
+/// Forward linear single-pass 64-bit clean of a cropped top-down 32BGRA region into tightly packed 32BGRA.
+/// Performs ZERO BGRA->RGBA swap and ZERO Y-flip (both are free in the GPU fragment shader), processing 4 pixels per fast-path step.
+func cleanBGRACrop(
+    srcBase: UnsafeRawPointer,
+    srcRowBytes: Int,
+    dstBase: UnsafeMutableRawPointer,
+    cropX: Int,
+    cropY: Int,
+    cropWidth: Int,
+    cropHeight: Int
+) {
+    let dstRowBytes = cropWidth &* 4
+    let pairs = cropWidth &>> 1
+    let maskHighNibble: UInt64 = 0xF000_0000_F000_0000
+    let maskOpaquePair: UInt64 = 0xFE00_0000_FE00_0000
+    let fullOpaquePair: UInt64 = 0xFF00_0000_FF00_0000
+
+    for row in 0..<cropHeight {
+        let srcPtr = srcBase.advanced(by: (cropY &+ row) &* srcRowBytes &+ (cropX &* 4))
+        let dstPtr = dstBase.advanced(by: row &* dstRowBytes)
+        let src64 = srcPtr.assumingMemoryBound(to: UInt64.self)
+        let dst64 = dstPtr.assumingMemoryBound(to: UInt64.self)
+        let src32 = srcPtr.assumingMemoryBound(to: UInt32.self)
+        let dst32 = dstPtr.assumingMemoryBound(to: UInt32.self)
+
+        var p = 0
+        while p &+ 1 < pairs {
+            let v0 = src64[p]
+            let v1 = src64[p &+ 1]
+            if ((v0 | v1) & maskHighNibble) == 0 {
+                // Fast path: 4 transparent pixels (A <= 15) cleared in 2 stores.
+                dst64[p] = 0
+                dst64[p &+ 1] = 0
+            } else if ((v0 & v1) & maskOpaquePair) == maskOpaquePair {
+                // Fast path: 4 opaque pixels (A >= 254) copied with A=255 and zero channel swizzle.
+                dst64[p] = v0 | fullOpaquePair
+                dst64[p &+ 1] = v1 | fullOpaquePair
+            } else {
+                let x0 = p &<< 1
+                for k in 0..<4 {
+                    dst32[x0 &+ k] = cleanBGRAPixel(src32[x0 &+ k])
+                }
+            }
+            p &+= 2
+        }
+
+        var x = p &<< 1
+        while x < cropWidth {
+            dst32[x] = cleanBGRAPixel(src32[x])
+            x &+= 1
+        }
+    }
+}
+
+/// Pure row-by-row NEON `memcpy` of a cropped 32BGRA region for GPU-rendered streaming frames
+/// where the Metal fragment shader (`edgeDefringeSource`) performs alpha floor + RGB clamping at zero CPU cost.
+private func copyBGRACropFast(
+    srcBase: UnsafeRawPointer,
+    srcRowBytes: Int,
+    dstBase: UnsafeMutableRawPointer,
+    cropX: Int,
+    cropY: Int,
+    cropWidth: Int,
+    cropHeight: Int
+) {
+    let dstRowBytes = cropWidth &* 4
+    let xOffset = cropX &* 4
+    for row in 0..<cropHeight {
+        memcpy(
+            dstBase.advanced(by: row &* dstRowBytes),
+            srcBase.advanced(by: (cropY &+ row) &* srcRowBytes &+ xOffset),
+            dstRowBytes
+        )
+    }
+}
+
+private struct CropBox: Sendable {
+    let x: Int
+    let y: Int
+    let w: Int
+    let h: Int
+}
+
+private final class CropCache: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: [Int: CropBox]())
+
+    func box(for sample: Int) -> CropBox? {
+        lock.withLock { $0[sample] }
+    }
+
+    func store(_ box: CropBox, for sample: Int) {
+        lock.withLock { $0[sample] = box }
+    }
+
+    func clear() {
+        lock.withLock { $0.removeAll(keepingCapacity: false) }
+    }
+}
+
+private final class PixelBufferBox: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+    init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
+}
+
+/// Converts a 32BGRA CVPixelBuffer into a tightly cropped, pooled, top-down 32BGRA buffer.
+/// Reuses cached per-sample crop bounds (`CropCache`) so looping clips skip pixel scanning completely after pass 1.
+private func pixelBufferToFrame(_ buffer: CVPixelBuffer, sample: Int, cleanCPU: Bool = false, cropCache: CropCache? = nil) -> DecodedFrame? {
+    CVPixelBufferLockBaseAddress(buffer, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+    guard let srcBase = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+    let width = CVPixelBufferGetWidth(buffer)
+    let height = CVPixelBufferGetHeight(buffer)
+    let srcRowBytes = CVPixelBufferGetBytesPerRow(buffer)
+    let crop: CropBox
+    if let cached = cropCache?.box(for: sample), cached.x + cached.w <= width, cached.y + cached.h <= height {
+        crop = cached
+    } else {
+        let computed = computeTightCrop(srcBase: srcBase, srcRowBytes: srcRowBytes, width: width, height: height)
+        crop = CropBox(x: computed.x, y: computed.y, w: computed.w, h: computed.h)
+        cropCache?.store(crop, for: sample)
+    }
+    let byteCount = crop.w * crop.h * 4
+    let dstBase = RGBABufferPool.shared.acquire(byteCount: byteCount)
+    if cleanCPU {
+        cleanBGRACrop(
+            srcBase: srcBase,
+            srcRowBytes: srcRowBytes,
+            dstBase: dstBase,
+            cropX: crop.x,
+            cropY: crop.y,
+            cropWidth: crop.w,
+            cropHeight: crop.h
+        )
+    } else {
+        copyBGRACropFast(
+            srcBase: srcBase,
+            srcRowBytes: srcRowBytes,
+            dstBase: dstBase,
+            cropX: crop.x,
+            cropY: crop.y,
+            cropWidth: crop.w,
+            cropHeight: crop.h
+        )
+    }
+    return DecodedFrame(
+        sample: sample,
+        fullWidth: width,
+        fullHeight: height,
+        cropX: crop.x,
+        cropY: crop.y,
+        cropWidth: crop.w,
+        cropHeight: crop.h,
+        baseAddress: dstBase,
+        byteCount: byteCount
+    )
+}
+
+/// Dedicated zero-copy background Metal decoder with a 4-frame `CVPixelBuffer` lookahead
+/// (absorbs 10-second loop wraps at 60fps with zero main-thread decoder cold starts).
+private final class AsyncMetalDecoder: @unchecked Sendable {
+    private static let lookaheadCount = 4
+    private let url: URL
+    private let sampleCount: Int
+    private let fps: Int
+    private let queue = DispatchQueue(label: "lab.deskpet.clip.metaldecode", qos: .userInitiated)
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State {
+        var buffer: [Int: PixelBufferBox] = [:]
+        var scheduled = false
+        var desiredStart = 0
+        var loopForward = false
+        var generation = 0
+    }
+
+    private var asset: AVMovie?
+    private var track: AVAssetTrack?
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var lastSample = -1
+
+    init(url: URL, sampleCount: Int, fps: Int) {
+        self.url = url
+        self.sampleCount = sampleCount
+        self.fps = fps
+    }
+
+    deinit {
+        let r = reader
+        r?.cancelReading()
+    }
+
+    func take(sample: Int) -> CVPixelBuffer? {
+        lock.withLock { $0.buffer.removeValue(forKey: sample) }?.buffer
+    }
+
+    private func windowIndices(from start: Int, loop: Bool) -> [Int] {
+        guard sampleCount > 0 else { return [] }
+        var indices: [Int] = []
+        indices.reserveCapacity(Self.lookaheadCount)
+        for offset in 0..<Self.lookaheadCount {
+            let raw = start + offset
+            let idx: Int
+            if loop {
+                idx = ((raw % sampleCount) + sampleCount) % sampleCount
+            } else {
+                guard raw < sampleCount else { break }
+                idx = raw
+            }
+            if !indices.contains(idx) { indices.append(idx) }
+        }
+        return indices
+    }
+
+    func prefetchAhead(from nextSample: Int, loop: Bool) {
+        let wrapped = loop ? ((nextSample % sampleCount) + sampleCount) % sampleCount : nextSample
+        guard wrapped >= 0 && wrapped < sampleCount else { return }
+        let window = windowIndices(from: wrapped, loop: loop)
+        let shouldDispatch = lock.withLock { state -> Bool in
+            state.desiredStart = wrapped
+            state.loopForward = loop
+            if state.buffer.count > Self.lookaheadCount {
+                let keep = Set(window)
+                state.buffer = state.buffer.filter { keep.contains($0.key) }
+            }
+            if window.allSatisfy({ state.buffer[$0] != nil }) { return false }
+            if state.scheduled { return false }
+            state.scheduled = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        queue.async { [weak self] in self?.fillLookahead() }
+    }
+
+    func stop() {
+        let gen = lock.withLock { state -> Int in
+            state.generation += 1
+            state.buffer.removeAll()
+            state.scheduled = false
+            return state.generation
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.lock.withLock({ $0.generation }) == gen {
+                self.closeReader()
+            }
+        }
+    }
+
+    private func closeReader() {
+        reader?.cancelReading()
+        reader = nil
+        output = nil
+        lastSample = -1
+    }
+
+    private func ensureTrack() -> (AVMovie, AVAssetTrack)? {
+        if let asset, let track { return (asset, track) }
+        let loaded = AVMovie(url: url, options: nil)
+        guard let first = loaded.tracks.first(where: { $0.mediaType == .video }) else { return nil }
+        asset = loaded
+        track = first
+        return (loaded, first)
+    }
+
+    private func decodeOnQueue(_ index: Int) -> PixelBufferBox? {
+        if output == nil || index <= lastSample || index > lastSample + 6 {
+            closeReader()
+            guard let (loaded, videoTrack) = ensureTrack(),
+                  let next = try? AVAssetReader(asset: loaded) else { return nil }
+            let stream = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ])
+            guard next.canAdd(stream) else { return nil }
+            next.add(stream)
+            next.timeRange = CMTimeRange(start: CMTime(value: Int64(index), timescale: Int32(fps)), duration: .positiveInfinity)
+            guard next.startReading() else { return nil }
+            reader = next
+            output = stream
+            lastSample = index - 1
+        }
+        while let sb = output?.copyNextSampleBuffer() {
+            lastSample = Int((sb.presentationTimeStamp.seconds * Double(fps)).rounded())
+            guard lastSample >= index else { continue }
+            guard let pb = sb.imageBuffer else { return nil }
+            return PixelBufferBox(pb)
+        }
+        closeReader()
+        return nil
+    }
+
+    private func fillLookahead() {
+        while true {
+            let work = lock.withLock { state -> (targets: [Int], gen: Int)? in
+                let window = windowIndices(from: state.desiredStart, loop: state.loopForward)
+                let targets = window.filter { state.buffer[$0] == nil }
+                if targets.isEmpty {
+                    state.scheduled = false
+                    return nil
+                }
+                return (targets, state.generation)
+            }
+            guard let work else { return }
+            for idx in work.targets {
+                if lock.withLock({ $0.generation }) != work.gen { return }
+                guard let box = decodeOnQueue(idx) else { continue }
+                lock.withLock { state in
+                    if state.generation == work.gen {
+                        state.buffer[idx] = box
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated background sequential decoder with a 4-frame lookahead buffer (~2.5 MB)
+/// so playback absorbs loop wraps and fast walk/dance transitions without ever blocking the main thread.
+private final class AsyncFrameDecoder: @unchecked Sendable {
+    private static let lookaheadCount = 4
+    private let url: URL
+    private let sampleCount: Int
+    private let fps: Int
+    private let cropCache: CropCache
+    private let queue = DispatchQueue(label: "lab.deskpet.clip.decode", qos: .userInitiated)
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State {
+        var buffer: [Int: DecodedFrame] = [:]
+        var scheduled = false
+        var desiredStart = 0
+        var loopForward = false
+        var generation = 0
+    }
+
+    // Accessed strictly on `queue`.
+    private var asset: AVMovie?
+    private var track: AVAssetTrack?
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var lastSample = -1
+
+    init(url: URL, sampleCount: Int, fps: Int, cropCache: CropCache) {
+        self.url = url
+        self.sampleCount = sampleCount
+        self.fps = fps
+        self.cropCache = cropCache
+    }
+
+    deinit {
+        let reader = self.reader
+        reader?.cancelReading()
+    }
+
+    func take(sample: Int) -> DecodedFrame? {
+        lock.withLock { $0.buffer.removeValue(forKey: sample) }
+    }
+
+    private func windowIndices(from start: Int, loop: Bool) -> [Int] {
+        guard sampleCount > 0 else { return [] }
+        var indices: [Int] = []
+        indices.reserveCapacity(Self.lookaheadCount)
+        for offset in 0..<Self.lookaheadCount {
+            let raw = start + offset
+            let idx: Int
+            if loop {
+                idx = ((raw % sampleCount) + sampleCount) % sampleCount
+            } else {
+                guard raw < sampleCount else { break }
+                idx = raw
+            }
+            if !indices.contains(idx) {
+                indices.append(idx)
+            }
+        }
+        return indices
+    }
+
+    func prefetchAhead(from nextSample: Int, loop: Bool) {
+        let wrapped = loop ? ((nextSample % sampleCount) + sampleCount) % sampleCount : nextSample
+        guard wrapped >= 0 && wrapped < sampleCount else { return }
+        let window = windowIndices(from: wrapped, loop: loop)
+        let shouldDispatch = lock.withLock { state -> Bool in
+            state.desiredStart = wrapped
+            state.loopForward = loop
+            if state.buffer.count > Self.lookaheadCount {
+                let keep = Set(window)
+                state.buffer = state.buffer.filter { keep.contains($0.key) }
+            }
+            if window.allSatisfy({ state.buffer[$0] != nil }) {
+                return false
+            }
+            if state.scheduled { return false }
+            state.scheduled = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        queue.async { [weak self] in self?.fillLookahead() }
+    }
+
+    func stop() {
+        let gen = lock.withLock { state -> Int in
+            state.generation += 1
+            state.buffer.removeAll()
+            state.scheduled = false
+            return state.generation
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let current = self.lock.withLock { $0.generation }
+            if current == gen {
+                self.closeReader()
+            }
+        }
+    }
+
+    private func closeReader() {
+        reader?.cancelReading()
+        reader = nil
+        output = nil
+        lastSample = -1
+    }
+
+    private func ensureTrack() -> (AVMovie, AVAssetTrack)? {
+        if let asset, let track { return (asset, track) }
+        let loaded = AVMovie(url: url, options: nil)
+        guard let first = loaded.tracks.first(where: { $0.mediaType == .video }) else { return nil }
+        asset = loaded
+        track = first
+        return (loaded, first)
+    }
+
+    private func decodeOnQueue(_ index: Int) -> DecodedFrame? {
+        if output == nil || index <= lastSample || index > lastSample + 6 {
+            closeReader()
+            guard let (loaded, videoTrack) = ensureTrack(),
+                  let next = try? AVAssetReader(asset: loaded) else { return nil }
+            let stream = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            guard next.canAdd(stream) else { return nil }
+            next.add(stream)
+            next.timeRange = CMTimeRange(start: CMTime(value: Int64(index), timescale: Int32(fps)), duration: .positiveInfinity)
+            guard next.startReading() else { return nil }
+            reader = next
+            output = stream
+            lastSample = index - 1
+        }
+        while let sampleBuffer = output?.copyNextSampleBuffer() {
+            lastSample = Int((sampleBuffer.presentationTimeStamp.seconds * Double(fps)).rounded())
+            guard lastSample >= index else { continue }
+            guard let pb = sampleBuffer.imageBuffer else { return nil }
+            return pixelBufferToFrame(pb, sample: index, cropCache: cropCache)
+        }
+        closeReader()
+        return nil
+    }
+
+    private func fillLookahead() {
+        while true {
+            let work = lock.withLock { state -> (targets: [Int], gen: Int)? in
+                let window = windowIndices(from: state.desiredStart, loop: state.loopForward)
+                let targets = window.filter { state.buffer[$0] == nil }
+                if targets.isEmpty {
+                    state.scheduled = false
+                    return nil
+                }
+                return (targets, state.generation)
+            }
+            guard let work else { return }
+            for idx in work.targets {
+                let currentGen = lock.withLock { $0.generation }
+                if currentGen != work.gen { return }
+                guard let frame = decodeOnQueue(idx) else { continue }
+                lock.withLock { state in
+                    if state.generation == work.gen {
+                        state.buffer[idx] = frame
+                    }
+                }
+            }
+        }
+    }
+}
+
+private final class CachedTextureFrame {
+    let texture: SKTexture
+    let canvasRect: CGRect
+    init(texture: SKTexture, canvasRect: CGRect) {
+        self.texture = texture
+        self.canvasRect = canvasRect
+    }
+}
+
+@MainActor
+final class Clip {
+    // Walking and perching use the original 120 pose indices; movies play on their own 24 fps clock.
+    nonisolated static let count = 120, fps = 12.0, movieFPS = 24
+    nonisolated static let canvas = CGSize(width: 384, height: 224)
+    nonisolated static let footMargin: CGFloat = 39
+    nonisolated static let maskWidth = 96, maskHeight = 56
+
+    private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    private let url: URL
+    private let movie: AVMovie
+    private let track: AVAssetTrack
+    private let info: MovieInfo
+    private let loopsForward: Bool
+    private let cachedRange: ClosedRange<Int>?
+    private nonisolated(unsafe) var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var lastSample = -1
+    private var lastFrameData: DecodedFrame?
+    private var lastMetalSample = -1
+    private var lastMetalBuffer: CVPixelBuffer?
+    private var metalCache: [Int: CVPixelBuffer] = [:]
+    private nonisolated(unsafe) var metalReader: AVAssetReader?
+    private var metalOutput: AVAssetReaderTrackOutput?
+    private var metalReaderLastSample = -1
+    private var silhouettes: [Int: CGRect] = [:]
+    private var masks: [Int: [UInt8]] = [:]
+    private let textures: NSCache<NSNumber, CachedTextureFrame>?
+    private var cachedSamples = Set<Int>()
+    private var prewarmTask: Task<Void, Never>?
+    private let cropCache = CropCache()
+    private let prefetcher: AsyncFrameDecoder
+    private let metalPrefetcher: AsyncMetalDecoder
+    let frameInCanvas: CGRect
+    var sampleCount: Int { info.frames }
+    var clipFPS: Int { info.effectiveFPS }
+
+    init(_ action: Activity) throws {
+        guard let info = action.info, let url = Bundle.main.url(forResource: info.name, withExtension: "mov", subdirectory: "Movies") else {
+            throw ExtensionError("找不到动作素材：" + action.title)
+        }
+        self.url = url
+        self.info = info
+        self.loopsForward = action == .idle || action == .sleep || action == .think
+        frameInCanvas = CGRect(x: (Int(Self.canvas.width) - info.width) / 2, y: Int(Self.canvas.height) - info.top - info.height,
+                               width: info.width, height: info.height)
+        movie = AVMovie(url: url, options: nil)
+        guard let track = movie.tracks.first(where: { $0.mediaType == .video }) else {
+            throw ExtensionError("无法读取动作视频：" + action.title)
+        }
+        self.track = track
+        let effectiveFPS = info.effectiveFPS
+        prefetcher = AsyncFrameDecoder(url: url, sampleCount: info.frames, fps: effectiveFPS, cropCache: cropCache)
+        metalPrefetcher = AsyncMetalDecoder(url: url, sampleCount: info.frames, fps: effectiveFPS)
+
+        // Only cache compact, tightly-cropped hot working sets on demand (evicted after 30s idle):
+        // - walk running stride (poses 25..40)
+        // - wake perched breathing (poses 35..54)
+        if action == .walk {
+            let cache = NSCache<NSNumber, CachedTextureFrame>()
+            cache.totalCostLimit = (effectiveFPS > 30 ? 48 : 18) * 1024 * 1024
+            textures = cache
+            let lo = min(info.frames - 1, max(0, Int(25.0 * Double(info.frames) / Double(Self.count))))
+            let hi = min(info.frames - 1, max(lo, Int(40.0 * Double(info.frames) / Double(Self.count))))
+            cachedRange = lo...hi
+        } else if action == .wake {
+            let cache = NSCache<NSNumber, CachedTextureFrame>()
+            cache.totalCostLimit = (effectiveFPS > 30 ? 56 : 24) * 1024 * 1024
+            textures = cache
+            let lo = min(info.frames - 1, max(0, Int(35.0 * Double(info.frames) / Double(Self.count))))
+            let hi = min(info.frames - 1, max(lo, Int(54.0 * Double(info.frames) / Double(Self.count))))
+            cachedRange = lo...hi
+        } else {
+            textures = nil
+            cachedRange = nil
+        }
+    }
+
+    deinit {
+        reader?.cancelReading()
+        metalReader?.cancelReading()
+        prefetcher.stop()
+        metalPrefetcher.stop()
+        prewarmTask?.cancel()
+    }
+
+    func prefetchStart() {
+        prefetcher.prefetchAhead(from: 0, loop: loopsForward)
+    }
+
+    func prefetchMetalStart() {
+        metalPrefetcher.prefetchAhead(from: 0, loop: loopsForward)
+    }
+
+    func stopStreaming() {
+        releaseDecoder()
+        releaseMetalDecoder()
+        prefetcher.stop()
+        metalPrefetcher.stop()
+        lastFrameData = nil
+        lastMetalBuffer = nil
+        lastMetalSample = -1
+    }
+
+    private func releaseMetalDecoder() {
+        metalReader?.cancelReading()
+        metalReader = nil
+        metalOutput = nil
+        metalReaderLastSample = -1
+    }
+
+    /// Decodes `cachedRange` (e.g. `wake` perched breathing pendulum or `walk` stride loop) in a single
+    /// sequential forward pass (~15 ms, ~17–21 MB) so backward/looping frames never trigger full-GOP HEVC re-seeks.
+    private func warmMetalCachedRange() {
+        guard let cachedRange, metalCache.isEmpty else { return }
+        guard let next = try? AVAssetReader(asset: movie) else { return }
+        let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ])
+        guard next.canAdd(stream) else { return }
+        next.add(stream)
+        next.timeRange = CMTimeRange(
+            start: CMTime(value: Int64(cachedRange.lowerBound), timescale: Int32(clipFPS)),
+            duration: CMTime(value: Int64(cachedRange.count + 2), timescale: Int32(clipFPS))
+        )
+        guard next.startReading() else { return }
+        defer { next.cancelReading() }
+        while let sb = stream.copyNextSampleBuffer() {
+            let idx = Int((sb.presentationTimeStamp.seconds * Double(clipFPS)).rounded())
+            if idx > cachedRange.upperBound { break }
+            if cachedRange.contains(idx), let pb = sb.imageBuffer {
+                metalCache[idx] = pb
+            }
+        }
+    }
+
+    /// Zero-copy Metal pixel buffer fetch (no CPU lock, no crop scan, no `memcpy`).
+    func metalPixelBuffer(sample index: Int) -> CVPixelBuffer? {
+        if let cached = metalCache[index] {
+            lastMetalSample = index
+            lastMetalBuffer = cached
+            return cached
+        }
+        if let cachedRange, cachedRange.contains(index) {
+            warmMetalCachedRange()
+            if let cached = metalCache[index] {
+                lastMetalSample = index
+                lastMetalBuffer = cached
+                return cached
+            }
+        }
+        if lastMetalSample == index, let lastMetalBuffer {
+            return lastMetalBuffer
+        }
+        if let prefetched = metalPrefetcher.take(sample: index) {
+            lastMetalSample = index
+            lastMetalBuffer = prefetched
+            metalPrefetcher.prefetchAhead(from: index + 1, loop: loopsForward)
+            return prefetched
+        }
+        if metalOutput == nil || index <= metalReaderLastSample || index > metalReaderLastSample + 6 {
+            releaseMetalDecoder()
+            guard let next = try? AVAssetReader(asset: movie) else { return nil }
+            let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ])
+            guard next.canAdd(stream) else { return nil }
+            next.add(stream)
+            next.timeRange = CMTimeRange(start: CMTime(value: Int64(index), timescale: Int32(clipFPS)), duration: .positiveInfinity)
+            guard next.startReading() else { return nil }
+            metalReader = next
+            metalOutput = stream
+            metalReaderLastSample = index - 1
+        }
+        while let sb = metalOutput?.copyNextSampleBuffer() {
+            metalReaderLastSample = Int((sb.presentationTimeStamp.seconds * Double(clipFPS)).rounded())
+            guard metalReaderLastSample >= index else { continue }
+            guard let pb = sb.imageBuffer else { return nil }
+            lastMetalSample = index
+            lastMetalBuffer = pb
+            metalPrefetcher.prefetchAhead(from: index + 1, loop: loopsForward)
+            return pb
+        }
+        releaseMetalDecoder()
+        return nil
+    }
+
+    /// Releases cached stride/perch `SKTexture`s, Metal pixel buffer ranges, and hit-test masks when idle on desktop.
+    func evictCache() {
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        textures?.removeAllObjects()
+        cachedSamples.removeAll(keepingCapacity: false)
+        metalCache.removeAll(keepingCapacity: false)
+        masks.removeAll(keepingCapacity: false)
+        silhouettes.removeAll(keepingCapacity: false)
+    }
+
+    func evictMasks() {
+        masks.removeAll(keepingCapacity: false)
+        silhouettes.removeAll(keepingCapacity: false)
+    }
+
+    private func releaseDecoder() {
+        reader?.cancelReading()
+        reader = nil
+        output = nil
+        lastSample = -1
+    }
+
+    func sample(forPose frame: Int, fraction: Double = 0) -> Int {
+        min(sampleCount - 1, max(0, Int((Double(frame) + fraction) * Double(sampleCount) / Double(Self.count))))
+    }
+
+    nonisolated static func purgeSharedMemoryPool() {
+        RGBABufferPool.shared.purge()
+    }
+
+    private func decodeFrame(_ index: Int, cleanCPU: Bool = false) -> DecodedFrame? {
+        if !cleanCPU, let lastFrameData, lastFrameData.sample == index { return lastFrameData }
+        if !cleanCPU, let prefetched = prefetcher.take(sample: index) {
+            lastFrameData = prefetched
+            return prefetched
+        }
+        if output == nil || index <= lastSample || index > lastSample + 6 {
+            reader?.cancelReading()
+            guard let next = try? AVAssetReader(asset: movie) else { return nil }
+            let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            guard next.canAdd(stream) else { return nil }
+            next.add(stream)
+            next.timeRange = CMTimeRange(start: CMTime(value: Int64(index), timescale: Int32(clipFPS)), duration: .positiveInfinity)
+            guard next.startReading() else { return nil }
+            reader = next
+            output = stream
+            lastSample = index - 1
+            lastFrameData = nil
+        }
+        while let sampleBuffer = output?.copyNextSampleBuffer() {
+            lastSample = Int((sampleBuffer.presentationTimeStamp.seconds * Double(clipFPS)).rounded())
+            guard lastSample >= index else { continue }
+            guard let buffer = sampleBuffer.imageBuffer,
+                  let decoded = pixelBufferToFrame(buffer, sample: index, cleanCPU: cleanCPU, cropCache: cropCache) else { return nil }
+            lastFrameData = decoded
+            return decoded
+        }
+        releaseDecoder()
+        lastFrameData = nil
+        return nil
+    }
+
+    private func makeCGImage(from decoded: DecodedFrame) -> CGImage? {
+        // Native 32BGRA top-down premultipliedFirst | byteOrder32Little — zero byte swap needed.
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let provider = CGDataProvider(data: decoded.makeDataCopy() as CFData) else { return nil }
+        return CGImage(
+            width: decoded.cropWidth,
+            height: decoded.cropHeight,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: decoded.cropWidth * 4,
+            space: Self.rgbColorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    func image(at frame: Int) -> CGImage? {
+        guard let decoded = decodeFrame(sample(forPose: frame), cleanCPU: true),
+              let cg = makeCGImage(from: decoded) else { return nil }
+        let size = CGSize(width: 768, height: 448)
+        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: Self.rgbColorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return nil }
+        ctx.scaleBy(x: size.width / Self.canvas.width, y: size.height / Self.canvas.height)
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: decoded.canvasRect(within: frameInCanvas))
+        return ctx.makeImage()
+    }
+
+    func texture(sample: Int) -> SKTexture? {
+        let key = NSNumber(value: sample)
+        if let entry = textures?.object(forKey: key) { return entry.texture }
+        guard let decoded = decodeFrame(sample) else { return nil }
+        let texture = SKTexture(data: decoded.makeDataCopy(), size: CGSize(width: decoded.cropWidth, height: decoded.cropHeight), flipped: false)
+        texture.filteringMode = .linear
+        texture.usesMipmaps = false
+        if let textures, let cachedRange, cachedRange.contains(sample) {
+            textures.setObject(CachedTextureFrame(texture: texture, canvasRect: decoded.canvasRect(within: frameInCanvas)), forKey: key, cost: decoded.byteCount)
+            cachedSamples.insert(sample)
+            if cachedSamples.count >= cachedRange.count {
+                releaseDecoder()
+            }
+        } else {
+            prefetcher.prefetchAhead(from: sample + 1, loop: loopsForward)
+        }
+        return texture
+    }
+
+    /// Streams tightly cropped top-down 32BGRA frames into a double-buffered ping-pong `SKMutableTexture` ring,
+    /// returning both the texture and its exact sub-rectangle inside `Clip.canvas` for zero-stall 1:1 native sharpness.
+    func render(sample: Int, into ring: StreamTextureRing) -> (texture: SKTexture, canvasRect: CGRect)? {
+        let key = NSNumber(value: sample)
+        if let cached = textures?.object(forKey: key) {
+            return (cached.texture, cached.canvasRect)
+        }
+        guard let decoded = decodeFrame(sample) else { return nil }
+        let rect = decoded.canvasRect(within: frameInCanvas)
+        if let textures, let cachedRange, cachedRange.contains(sample) {
+            let texture = SKTexture(data: decoded.makeDataCopy(), size: CGSize(width: decoded.cropWidth, height: decoded.cropHeight), flipped: false)
+            texture.filteringMode = .linear
+            texture.usesMipmaps = false
+            textures.setObject(CachedTextureFrame(texture: texture, canvasRect: rect), forKey: key, cost: decoded.byteCount)
+            cachedSamples.insert(sample)
+            if cachedSamples.count >= cachedRange.count {
+                releaseDecoder()
+            }
+            return (texture, rect)
+        }
+
+        let targetSize = CGSize(width: decoded.cropWidth, height: decoded.cropHeight)
+        let mutable = ring.acquire(size: targetSize)
+        mutable.modifyPixelData { dstPtr, length in
+            guard let dstPtr, length >= decoded.byteCount else { return }
+            memcpy(dstPtr, decoded.baseAddress, decoded.byteCount)
+        }
+        prefetcher.prefetchAhead(from: sample + 1, loop: loopsForward)
+        return (mutable, rect)
+    }
+
+    /// Pre-decodes the compact hot working set off the main thread when walking/perching starts.
+    func prewarm(samples range: ClosedRange<Int>) {
+        guard let textures, prewarmTask == nil else { return }
+        let clampedLow = max(0, min(sampleCount - 1, range.lowerBound))
+        let clampedHigh = max(clampedLow, min(sampleCount - 1, range.upperBound))
+        let missing = (clampedLow...clampedHigh).filter { textures.object(forKey: NSNumber(value: $0)) == nil }
+        guard !missing.isEmpty else { return }
+        let first = missing.first!, last = missing.last!
+        let targetSet = Set(missing)
+        let fps = clipFPS
+        let movieURL = url
+        let baseFrameInCanvas = frameInCanvas
+        prewarmTask = Task.detached(priority: .utility) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in self?.prewarmTask = nil }
+            }
+            let asset = AVURLAsset(url: movieURL)
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let reader = try? AVAssetReader(asset: asset) else { return }
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            guard reader.canAdd(output) else { return }
+            reader.add(output)
+            reader.timeRange = CMTimeRange(
+                start: CMTime(value: Int64(first), timescale: Int32(fps)),
+                duration: CMTime(value: Int64(last - first + 2), timescale: Int32(fps))
+            )
+            guard reader.startReading() else { return }
+            var decoded: [(sample: Int, width: Int, height: Int, rect: CGRect, data: Data)] = []
+            decoded.reserveCapacity(targetSet.count)
+            while !Task.isCancelled, let buffer = output.copyNextSampleBuffer() {
+                let idx = Int((buffer.presentationTimeStamp.seconds * Double(fps)).rounded())
+                if idx > last { break }
+                guard targetSet.contains(idx), let imgBuf = buffer.imageBuffer,
+                      let frame = pixelBufferToFrame(imgBuf, sample: idx) else { continue }
+                decoded.append((frame.sample, frame.cropWidth, frame.cropHeight, frame.canvasRect(within: baseFrameInCanvas), frame.makeDataCopy()))
+            }
+            reader.cancelReading()
+            guard !Task.isCancelled else { return }
+            let results = decoded
+            await MainActor.run { [weak self] in
+                guard let self, let cache = self.textures, self.prewarmTask?.isCancelled != true else { return }
+                for frame in results {
+                    let key = NSNumber(value: frame.sample)
+                    if cache.object(forKey: key) == nil {
+                        let tex = SKTexture(data: frame.data, size: CGSize(width: frame.width, height: frame.height), flipped: false)
+                        tex.filteringMode = .linear
+                        tex.usesMipmaps = false
+                        cache.setObject(CachedTextureFrame(texture: tex, canvasRect: frame.rect), forKey: key, cost: frame.data.count)
+                        self.cachedSamples.insert(frame.sample)
+                    }
+                }
+                if let range = self.cachedRange, self.cachedSamples.count >= range.count {
+                    self.releaseDecoder()
+                }
+            }
+        }
+    }
+
+    /// Builds the 96x56 hit-test alpha mask directly from the cropped top-down 32BGRA buffer.
+    private func buildMask(_ decoded: DecodedFrame, bucket: Int) {
+        let mw = Self.maskWidth, mh = Self.maskHeight
+        let canvasW = Double(Self.canvas.width), canvasH = Double(Self.canvas.height)
+        let frameLeft = Double(Int(Self.canvas.width) - info.width) / 2.0
+        let frameTop = Double(info.top)
+        let frameW = Double(info.width)
+        let frameH = Double(info.height)
+        let srcW = decoded.fullWidth, srcH = decoded.fullHeight
+        let scaleX = Double(srcW) / frameW
+        let scaleY = Double(srcH) / frameH
+        let cropX = decoded.cropX, cropY = decoded.cropY
+        let cropW = decoded.cropWidth, cropH = decoded.cropHeight
+        var mask = [UInt8](repeating: 0, count: mw * mh)
+        let src = decoded.baseAddress.assumingMemoryBound(to: UInt8.self)
+        mask.withUnsafeMutableBufferPointer { dst in
+            var outIdx = 0
+            for my in 0..<mh {
+                let cy = (Double(my) + 0.5) * canvasH / Double(mh)
+                let fy = cy - frameTop
+                if fy < 0 || fy >= frameH {
+                    outIdx += mw
+                    continue
+                }
+                let sy = min(srcH - 1, max(0, Int(fy * scaleY)))
+                let cyRel = sy - cropY
+                if cyRel < 0 || cyRel >= cropH {
+                    outIdx += mw
+                    continue
+                }
+                let rowOffset = cyRel * cropW * 4
+                for mx in 0..<mw {
+                    let cx = (Double(mx) + 0.5) * canvasW / Double(mw)
+                    let fx = cx - frameLeft
+                    if fx >= 0 && fx < frameW {
+                        let sx = min(srcW - 1, max(0, Int(fx * scaleX)))
+                        let cxRel = sx - cropX
+                        if cxRel >= 0 && cxRel < cropW {
+                            dst[outIdx] = src[rowOffset + cxRel * 4 + 3]
+                        }
+                    }
+                    outIdx += 1
+                }
+            }
+        }
+        masks[bucket] = mask
+    }
+
+    /// Builds the 96x56 hit-test alpha mask directly from an already-decoded Metal `CVPixelBuffer`
+    /// without spinning up a second CPU `AVAssetReader` or copying frame pixels.
+    private func buildMask(from buffer: CVPixelBuffer, bucket: Int) {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
+        let srcW = CVPixelBufferGetWidth(buffer)
+        let srcH = CVPixelBufferGetHeight(buffer)
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        guard srcW > 0, srcH > 0, rowBytes >= srcW * 4 else { return }
+
+        let mw = Self.maskWidth, mh = Self.maskHeight
+        let canvasW = Double(Self.canvas.width), canvasH = Double(Self.canvas.height)
+        let frameLeft = Double(Int(Self.canvas.width) - info.width) / 2.0
+        let frameTop = Double(info.top)
+        let frameW = Double(info.width)
+        let frameH = Double(info.height)
+        let scaleX = Double(srcW) / frameW
+        let scaleY = Double(srcH) / frameH
+        var mask = [UInt8](repeating: 0, count: mw * mh)
+        let src = base.assumingMemoryBound(to: UInt8.self)
+        mask.withUnsafeMutableBufferPointer { dst in
+            var outIdx = 0
+            for my in 0..<mh {
+                let cy = (Double(my) + 0.5) * canvasH / Double(mh)
+                let fy = cy - frameTop
+                if fy < 0 || fy >= frameH {
+                    outIdx += mw
+                    continue
+                }
+                let sy = min(srcH - 1, max(0, Int(fy * scaleY)))
+                let rowOffset = sy * rowBytes
+                for mx in 0..<mw {
+                    let cx = (Double(mx) + 0.5) * canvasW / Double(mw)
+                    let fx = cx - frameLeft
+                    if fx >= 0 && fx < frameW {
+                        let sx = min(srcW - 1, max(0, Int(fx * scaleX)))
+                        dst[outIdx] = src[rowOffset + sx * 4 + 3]
+                    }
+                    outIdx += 1
+                }
+            }
+        }
+        masks[bucket] = mask
+    }
+
+    private func mask(for sample: Int) -> [UInt8]? {
+        let bucket = clipFPS >= 48 ? (sample / 2) : sample
+        if let cached = masks[bucket] { return cached }
+        if let pb = (lastMetalSample == sample ? lastMetalBuffer : nil) ?? metalCache[sample] {
+            buildMask(from: pb, bucket: bucket)
+        } else if let raw = decodeFrame(sample) {
+            buildMask(raw, bucket: bucket)
+        }
+        return masks[bucket]
+    }
+
+    // Normalized, bottom-left coordinates, using the same alpha threshold as hit testing.
+    func silhouette(sample: Int) -> CGRect? {
+        let bucket = clipFPS >= 48 ? (sample / 2) : sample
+        if let rect = silhouettes[bucket] { return rect }
+        guard let mask = mask(for: sample) else { return nil }
+        let w = Self.maskWidth, h = Self.maskHeight
+        var left = w, right = -1, top = h, bottom = -1
+        for i in mask.indices where mask[i] > 30 {
+            let x = i % w, y = i / w
+            if x < left { left = x }
+            if x > right { right = x }
+            if y < top { top = y }
+            if y > bottom { bottom = y }
+        }
+        guard right >= left else { return nil }
+        let rect = CGRect(x: CGFloat(left) / CGFloat(w), y: CGFloat(h - 1 - bottom) / CGFloat(h),
+                          width: CGFloat(right - left + 1) / CGFloat(w), height: CGFloat(bottom - top + 1) / CGFloat(h))
+        silhouettes[bucket] = rect
+        return rect
+    }
+
+    func contains(_ point: CGPoint, in size: CGSize, frame: Int, flipped: Bool) -> Bool {
+        contains(point, in: size, sample: sample(forPose: frame), flipped: flipped)
+    }
+
+    func contains(_ point: CGPoint, in size: CGSize, sample: Int, flipped: Bool) -> Bool {
+        guard CGRect(origin: .zero, size: size).contains(point) else { return false }
+        guard let mask = mask(for: sample) else { return false }
+        let px = min(Self.maskWidth - 1, Int(point.x / size.width * CGFloat(Self.maskWidth)))
+        let py = min(Self.maskHeight - 1, Int(point.y / size.height * CGFloat(Self.maskHeight)))
+        return mask[(Self.maskHeight - 1 - py) * Self.maskWidth + (flipped ? Self.maskWidth - 1 - px : px)] > 30
+    }
+}

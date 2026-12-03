@@ -1,0 +1,3 @@
+import DeskPetCore
+
+DeskPetLauncher.run()

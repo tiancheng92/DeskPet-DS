@@ -1,0 +1,15 @@
+{
+  "originHash" : "7401bc3d5498bd0789f54564e418766defcec751eb3e28fd402e5cc6c8243129",
+  "pins" : [
+    {
+      "identity" : "swift-ai-sdk",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/zaidmukaddam/swift-ai-sdk.git",
+      "state" : {
+        "revision" : "d8d108ccf606a154647ef7eae948775a1e7aa969",
+        "version" : "0.3.0"
+      }
+    }
+  ],
+  "version" : 3
+}

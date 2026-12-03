@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>lab.deskpet.whale</string>
+<key>CFBundleName</key><string>蓝色大肥鱼</string>
+<key>CFBundleDisplayName</key><string>蓝色大肥鱼</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleExecutable</key><string>DeskPet</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>NSAppleEventsUsageDescription</key><string>陪看时，蓝色大肥鱼通过 Chrome 普通窗口定位 B 站小窗。开启自动总结后，会读取视频字幕并交给 DeepSeek 总结。</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>读取日历以在本机显示日程提醒。询问日程时，将相关日程标题和时间交给 DeepSeek 回答。</string>
+<key>NSCalendarsUsageDescription</key><string>读取日历以在本机显示日程提醒。询问日程时，将相关日程标题和时间交给 DeepSeek 回答。</string>
+<key>NSRemindersFullAccessUsageDescription</key><string>读取未完成事项以在本机显示到期提醒。询问待办时，将相关未完成事项的标题和截止时间交给 DeepSeek 回答。</string>
+<key>NSRemindersUsageDescription</key><string>读取未完成事项以在本机显示到期提醒。询问待办时，将相关未完成事项的标题和截止时间交给 DeepSeek 回答。</string>
+<key>NSLocationUsageDescription</key><string>查询当前位置时，经纬度、定位误差和附近地址会交给 DeepSeek；搜索周边时，Apple 地图会使用位置查找地点，DeepSeek 会收到地点及距离。</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>查询当前位置时，经纬度、定位误差和附近地址会交给 DeepSeek；搜索周边时，Apple 地图会使用位置查找地点，DeepSeek 会收到地点及距离。</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleURLTypes</key>
+<array>
+    <dict>
+        <key>CFBundleURLName</key><string>lab.deskpet.whale.hook</string>
+        <key>CFBundleURLSchemes</key>
+        <array>
+            <string>deskpet</string>
+        </array>
+    </dict>
+</array>
+</dict></plist>
