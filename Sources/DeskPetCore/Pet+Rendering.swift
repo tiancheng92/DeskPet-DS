@@ -1,0 +1,189 @@
+import AppKit
+import SpriteKit
+
+// Drawing the current clip frame through Metal or SpriteKit, sprite layout and pixel hit testing.
+extension Pet {
+    /// GPU BGRA->RGBA swizzle, vertical flip, and edge color-decontamination shader:
+    /// - Performs BGRA->RGBA swizzle (`.bgra`) and top-down->bottom-up UV flip (`1.0 - y`) at zero CPU cost.
+    /// - ~98% of pixels (transparent background `a <= 0.02` & opaque interior `a >= 0.96`) exit on the first texture fetch.
+    /// - Only the ~2% semi-transparent silhouette band samples a branch-free 12-tap concentric ring of opaque neighbors to replace white-matted outline color while preserving detached translucent effects (steam/sparkles).
+    static let edgeDefringeSource = """
+    void main() {
+        vec2 uv = vec2(v_tex_coord.x, 1.0 - v_tex_coord.y);
+        vec4 c = texture2D(u_texture, uv).bgra;
+        float a = c.a;
+        vec4 outColor = vec4(0.0);
+        if (a >= 0.99) {
+            outColor = vec4(c.rgb, 1.0) * v_color_mix.a;
+        } else if (a >= 0.96) {
+            outColor = vec4(min(c.rgb, vec3(a)), a) * v_color_mix.a;
+        } else if (a > 0.06) {
+            vec3 sumRGB = vec3(0.0);
+            float sumW = 0.0;
+            vec2 t = u_texel_size;
+            vec4 n;
+            // Ring 1 cardinal (d2 = 1.0, w = 0.6667)
+            n = texture2D(u_texture, uv + vec2( t.x,  0.0)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.6667; sumW += 0.6667; }
+            n = texture2D(u_texture, uv + vec2(-t.x,  0.0)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.6667; sumW += 0.6667; }
+            n = texture2D(u_texture, uv + vec2( 0.0,  t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.6667; sumW += 0.6667; }
+            n = texture2D(u_texture, uv + vec2( 0.0, -t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.6667; sumW += 0.6667; }
+            // Ring 1 diagonal (d2 = 2.0, w = 0.4000)
+            n = texture2D(u_texture, uv + vec2( t.x,  t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.4000; sumW += 0.4000; }
+            n = texture2D(u_texture, uv + vec2(-t.x,  t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.4000; sumW += 0.4000; }
+            n = texture2D(u_texture, uv + vec2( t.x, -t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.4000; sumW += 0.4000; }
+            n = texture2D(u_texture, uv + vec2(-t.x, -t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.4000; sumW += 0.4000; }
+            // Ring 2 cardinal (d2 = 4.0, w = 0.2222)
+            n = texture2D(u_texture, uv + vec2( 2.0 * t.x,  0.0)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.2222; sumW += 0.2222; }
+            n = texture2D(u_texture, uv + vec2(-2.0 * t.x,  0.0)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.2222; sumW += 0.2222; }
+            n = texture2D(u_texture, uv + vec2( 0.0,  2.0 * t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.2222; sumW += 0.2222; }
+            n = texture2D(u_texture, uv + vec2( 0.0, -2.0 * t.y)).bgra; if (n.a >= 0.90) { sumRGB += (n.rgb / n.a) * 0.2222; sumW += 0.2222; }
+
+            float cleanA = clamp((a - 0.04) / 0.94, 0.0, 1.0);
+            vec3 origRGB = clamp(c.rgb / max(a, 0.01), 0.0, 1.0);
+            if (sumW > 0.0) {
+                vec3 neighborRGB = sumRGB / sumW;
+                float trust = 1.0 - smoothstep(0.15, 0.85, cleanA);
+                vec3 finalRGB = mix(origRGB, neighborRGB, trust) * cleanA;
+                outColor = vec4(finalRGB, cleanA) * v_color_mix.a;
+            } else if (a > 0.095) {
+                outColor = vec4(origRGB * cleanA, cleanA) * v_color_mix.a;
+            }
+        }
+        gl_FragColor = outColor;
+    }
+    """
+
+    func hitsCharacter(_ point: CGPoint, clip: Clip?, sample: Int) -> Bool {
+        let size = panel.frame.size
+        guard let parent = sprite.parent else { return false }
+        let local = sprite.convert(point, from: parent)
+        let pixel = CGPoint(x: local.x + size.width / 2, y: local.y + size.height / 2)
+        return clip?.contains(pixel, in: size, sample: sample, flipped: false) == true
+    }
+
+    func overTuckedHead(_ local: CGPoint, size: CGSize) -> Bool {
+        let pixel = CGPoint(x: local.x - size.width * 0.58, y: local.y)
+        return walkClip.contains(pixel, in: size, sample: walkClip.sample(forPose: 54), flipped: false)
+    }
+
+    var characterFrame: CGRect {
+        let frame = panel.frame
+        guard let parent = sprite.parent, let rect = displayedClip?.silhouette(sample: displayedSample) else { return frame }
+        func screenPoint(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            let point = sprite.convert(CGPoint(x: (x - 0.5) * frame.width, y: (y - 0.5) * frame.height), to: parent)
+            return CGPoint(x: frame.minX + point.x, y: frame.minY + point.y)
+        }
+        let a = screenPoint(rect.minX, rect.minY), b = screenPoint(rect.maxX, rect.maxY)
+        var bounds = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+        if sprite.zRotation != 0 {
+            for point in [screenPoint(rect.minX, rect.maxY), screenPoint(rect.maxX, rect.minY)] {
+                bounds = bounds.union(CGRect(origin: point, size: .zero))
+            }
+        }
+        return bounds
+    }
+
+    func layoutSprite(for rect: CGRect) {
+        let canvas = Clip.canvas
+        let size = panel.frame.size
+        guard rect.width > 0, rect.height > 0 else { return }
+        displayedCanvasRect = rect
+        lastLayoutPanelSize = size
+        sprite.anchorPoint = CGPoint(x: (canvas.width / 2 - rect.minX) / rect.width, y: (canvas.height / 2 - rect.minY) / rect.height)
+        let squash = sprite.yScale
+        sprite.yScale = 1
+        sprite.size = CGSize(width: size.width * rect.width / canvas.width, height: size.height * rect.height / canvas.height)
+        sprite.yScale = squash
+    }
+
+    func displayWalk(pose: Double, tilt: CGFloat = 0) {
+        let frame = Int(pose)
+        display(walkClip, sample: walkClip.sample(forPose: frame, fraction: pose - Double(frame)), tilt: tilt)
+    }
+
+    func display(_ clip: Clip, sample index: Int, tilt: CGFloat = 0) {
+        if sprite.zRotation != tilt { sprite.zRotation = tilt }
+        let useMetal = metalView != nil && sprite.warpGeometry == nil
+        if useMetal, let metalView {
+            if clip.frameInCanvas != displayedCanvasRect || panel.frame.size != lastLayoutPanelSize {
+                layoutSprite(for: clip.frameInCanvas)
+            }
+            let transform = MetalPetView.Transform(
+                panelSize: panel.frame.size,
+                canvasRect: clip.frameInCanvas,
+                canvasSize: Clip.canvas,
+                position: sprite.position,
+                xScale: sprite.xScale,
+                yScale: sprite.yScale,
+                rotation: sprite.zRotation,
+                alpha: sprite.alpha,
+                hydroGlow: hydroGlow
+            )
+            let clipID = ObjectIdentifier(clip)
+            let needsDraw = lastMetalDraw?.clip != clipID || lastMetalDraw?.sample != index || lastMetalDraw?.transform != transform
+            if needsDraw, let pb = clip.metalPixelBuffer(sample: index) {
+                if metalView.draw(pixelBuffer: pb, transform: transform) {
+                    lastMetalDraw = (clipID, index, transform)
+                    displayedClip = clip
+                    displayedSample = index
+                    if metalView.isHidden { metalView.isHidden = false }
+                    if !sprite.isHidden {
+                        sprite.isHidden = true
+                        sprite.texture = nil
+                        skClearFrames = 2
+                    }
+                }
+            }
+            let hasOverlay = (view.scene?.children.count ?? 0) > 1
+            if hasOverlay {
+                if view.isPaused { view.isPaused = false }
+            } else if skClearFrames > 0 {
+                // Keep SKView unpaused for 2 frames after hiding `sprite` so it renders a clean transparent
+                // framebuffer instead of freezing a stale SpriteKit silhouette over `MetalPetView`.
+                if view.isPaused { view.isPaused = false }
+                skClearFrames -= 1
+            } else if !view.isPaused {
+                view.isPaused = true
+            }
+        } else {
+            skClearFrames = 0
+            if let metalView, !metalView.isHidden {
+                metalView.isHidden = true
+                lastMetalDraw = nil
+            }
+            if sprite.isHidden { sprite.isHidden = false }
+            if view.isPaused { view.isPaused = false }
+            if (clip !== displayedClip || index != displayedSample), let rendered = clip.render(sample: index, into: streamTextures) {
+                if rendered.canvasRect != displayedCanvasRect || panel.frame.size != lastLayoutPanelSize {
+                    layoutSprite(for: rendered.canvasRect)
+                }
+                displayedClip = clip
+                displayedSample = index
+                let texSize = rendered.texture.size()
+                if texSize != lastTextureSize, texSize.width > 0, texSize.height > 0 {
+                    lastTextureSize = texSize
+                    texelSizeUniform.vectorFloat2Value = vector_float2(Float(1.0 / texSize.width), Float(1.0 / texSize.height))
+                }
+                if sprite.texture !== rendered.texture {
+                    sprite.texture = rendered.texture
+                }
+            }
+        }
+        let pointer = panel.mouseLocationOutsideOfEventStream
+        // Fast path: when cursor is outside the pet's panel bounds, skip SpriteKit coordinate transform & mask lookup.
+        if !view.pressed && !peeking && !CGRect(origin: .zero, size: panel.frame.size).contains(pointer) {
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+            return
+        }
+        let clipID = ObjectIdentifier(clip)
+        let hitBucket = clip.clipFPS >= 48 ? (index / 2) : index
+        if let cached = lastHitTest, cached.clip == clipID, cached.sample == hitBucket,
+           cached.pointer == pointer, cached.pressed == view.pressed, cached.peeking == peeking {
+            return
+        }
+        lastHitTest = (clipID, hitBucket, pointer, view.pressed, peeking)
+        let atTip = peeking && overTuckedHead(pointer, size: panel.frame.size)
+        let ignores = !view.pressed && !atTip && !hitsCharacter(pointer, clip: clip, sample: index)
+        if panel.ignoresMouseEvents != ignores { panel.ignoresMouseEvents = ignores }
+    }
+}
