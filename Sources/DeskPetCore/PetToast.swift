@@ -10,7 +10,7 @@ final class PetToast {
         var isError = false
         override var wantsUpdateLayer: Bool { true }
         override func updateLayer() {
-            layer?.cornerRadius = 14
+            layer?.cornerRadius = DeskPetTheme.Radius.lg
             layer?.cornerCurve = .continuous
             layer?.backgroundColor = (isError ? NSColor.systemRed.withAlphaComponent(0.92) : ChatPalette.ocean.withAlphaComponent(0.95)).cgColor
             layer?.borderWidth = 1
@@ -90,18 +90,12 @@ final class PetToast {
         )
         panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
 
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            panel.alphaValue = 1
-            panel.orderFrontRegardless()
-        } else {
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1
-            }
-        }
+        panel.deskPetFadeIn()
+        // The toast never takes focus, so announce it for VoiceOver users.
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+            .announcement: trimmed,
+            .priority: (isError ? NSAccessibilityPriorityLevel.high : .medium).rawValue
+        ])
 
         let work = DispatchWorkItem { [weak self] in
             self?.dismiss()
@@ -114,22 +108,7 @@ final class PetToast {
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         guard let panel, panel.isVisible else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            panel.orderOut(nil)
-            return
-        }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak panel] in
-            Task { @MainActor in
-                if let panel, panel.alphaValue <= 0.01 {
-                    panel.orderOut(nil)
-                    panel.alphaValue = 1
-                }
-            }
-        })
+        panel.deskPetFadeOut()
     }
 }
 
@@ -147,14 +126,15 @@ enum PetDialog {
     private final class SurfaceView: NSView {
         override var wantsUpdateLayer: Bool { true }
         override func updateLayer() {
-            layer?.cornerRadius = 18
+            layer?.cornerRadius = DeskPetTheme.Radius.window
             layer?.cornerCurve = .continuous
             layer?.backgroundColor = ChatPalette.paper.cgColor
             layer?.borderWidth = 1
-            layer?.borderColor = ChatPalette.seam.cgColor
+            layer?.borderColor = DeskPetTheme.Palette.border.cgColor
         }
     }
 
+    @MainActor
     private final class ButtonHandler: NSObject {
         var confirmed = false
         @objc func accept() {
@@ -215,7 +195,7 @@ enum PetDialog {
         icon.setContentHuggingPriority(.required, for: .horizontal)
 
         let heading = NSTextField(labelWithString: title)
-        heading.font = NSFontManager.shared.convert(.speechBubbleText, toSize: 18)
+        heading.font = DeskPetTheme.Font.dialogTitle
         heading.textColor = ChatPalette.ink
         heading.lineBreakMode = .byTruncatingTail
 
@@ -337,7 +317,7 @@ enum PetDialog {
         icon.setContentHuggingPriority(.required, for: .horizontal)
 
         let heading = NSTextField(labelWithString: "允许调用「\(tool)」？")
-        heading.font = NSFontManager.shared.convert(.speechBubbleText, toSize: 18)
+        heading.font = DeskPetTheme.Font.dialogTitle
         heading.textColor = ChatPalette.ink
         heading.lineBreakMode = .byTruncatingTail
 
@@ -353,9 +333,9 @@ enum PetDialog {
 
         let codeBox = NSBox()
         codeBox.boxType = .custom
-        codeBox.cornerRadius = 10
+        codeBox.cornerRadius = DeskPetTheme.Radius.sm
         codeBox.borderWidth = 1
-        codeBox.borderColor = ChatPalette.seam
+        codeBox.borderColor = DeskPetTheme.Palette.border
         codeBox.fillColor = ChatPalette.codePaper
         codeBox.contentViewMargins = NSSize(width: 6, height: 6)
 

@@ -6,8 +6,10 @@ extension ChatPanel {
     func updateStreamingReply(_ text: String) {
         pendingStreamText = text
         let now = ProcessInfo.processInfo.systemUptime
-        // Render first chunk immediately; coalesce subsequent high-frequency tokens to ~20Hz to avoid Auto Layout thrashing.
-        if streamingRow == nil || now - lastStreamFlush >= 0.05 {
+        // Render first chunk immediately; coalesce subsequent high-frequency tokens to ~20Hz (~10Hz for long replies)
+        // to avoid Auto Layout thrashing. Markdown parsing itself is incremental (see `MarkdownRenderer`).
+        let interval = text.utf16.count > 4000 ? 0.1 : 0.05
+        if streamingRow == nil || now - lastStreamFlush >= interval {
             flushStreamingReply()
             return
         }
@@ -16,7 +18,7 @@ extension ChatPanel {
             MainActor.assumeIsolated { self?.flushStreamingReply() }
         }
         streamFlushWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     private func flushStreamingReply() {
@@ -49,7 +51,7 @@ extension ChatPanel {
         guard !cleaned.isEmpty else { return }
         thinkingBaseText = cleaned
         if let existing = thinkingRow {
-            existing.label.stringValue = thinkingBaseText + String(repeating: " ·", count: thinkingDotCount)
+            existing.label.stringValue = thinkingText
         } else {
             showThinkingBubble(cleaned)
         }
@@ -59,22 +61,23 @@ extension ChatPanel {
         guard streamingRow == nil else { return }
         thinkingBaseText = base
         if let existing = thinkingRow {
-            existing.label.stringValue = thinkingBaseText + String(repeating: " ·", count: thinkingDotCount)
+            existing.label.stringValue = thinkingText
             return
         }
         let follow = scroll.documentVisibleRect.maxY >= messages.bounds.maxY - 24
         welcome.isHidden = true
-        let label = NSTextField(labelWithString: "\(thinkingBaseText) ·")
-        label.font = Self.messageFont
+        thinkingDotCount = 1
+        let label = NSTextField(labelWithString: thinkingText)
+        label.font = scaledMessageFont
         label.textColor = .secondaryLabelColor
         label.translatesAutoresizingMaskIntoConstraints = false
 
         let bubble = NSBox()
         bubble.boxType = .custom
         bubble.borderWidth = 1
-        bubble.borderColor = ChatPalette.seam
+        bubble.borderColor = DeskPetTheme.Palette.border
         bubble.fillColor = ChatPalette.rice
-        bubble.cornerRadius = 11
+        bubble.cornerRadius = DeskPetTheme.Radius.md
         bubble.contentViewMargins = .zero
         bubble.translatesAutoresizingMaskIntoConstraints = false
         bubble.contentView?.addSubview(label)
@@ -93,19 +96,31 @@ extension ChatPanel {
             label.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -7)
         ])
         thinkingRow = (row, label)
-        thinkingDotCount = 1
         thinkingTimer?.invalidate()
+        thinkingTimer = nil
+        // Under Reduce Motion the label stays a static "正在思考…".
+        if !DeskPetTheme.Motion.reduceMotion {
+            startThinkingTimer()
+        }
+        contentView?.layoutSubtreeIfNeeded()
+        if follow { scrollToBottom() }
+    }
+
+    /// "正在思考 · ·" with 1–3 animated dots, or a static ellipsis when Reduce Motion is on.
+    var thinkingText: String {
+        DeskPetTheme.Motion.reduceMotion ? thinkingBaseText + "…" : thinkingBaseText + String(repeating: " ·", count: thinkingDotCount)
+    }
+
+    private func startThinkingTimer() {
         let timer = Timer(timeInterval: 0.38, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let existing = self.thinkingRow else { return }
                 self.thinkingDotCount = (self.thinkingDotCount % 3) + 1
-                existing.label.stringValue = self.thinkingBaseText + String(repeating: " ·", count: self.thinkingDotCount)
+                existing.label.stringValue = self.thinkingText
             }
         }
         thinkingTimer = timer
         RunLoop.main.add(timer, forMode: .common)
-        contentView?.layoutSubtreeIfNeeded()
-        if follow { scrollToBottom() }
     }
 
     func hideThinkingBubble() {

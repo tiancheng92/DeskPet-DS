@@ -8,17 +8,22 @@ final class ChatBiliVideoCardView: NSView {
     private let thumbView = NSImageView()
     private let placeholderIcon = NSImageView()
     private var tracking: NSTrackingArea?
+    private var hovered = false
+    private var coverRequested = false
+    private let thumbBox = NSView()
+    /// Pills keep their dynamic colors so layer colors can be re-resolved when the appearance changes.
+    private var pills: [(view: NSView, color: NSColor)] = []
 
     init(video: BiliSeenVideo) {
         self.video = video
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 9
+        layer?.cornerRadius = DeskPetTheme.Radius.sm
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 1
-        updateColors()
         setupUI()
-        loadCover()
+        setupAccessibility()
+        updateColors()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -28,20 +33,65 @@ final class ChatBiliVideoCardView: NSView {
         updateColors()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // Only fetch the cover once the card is actually on screen (history pages build many cards at once).
+        if window != nil { loadCover() }
+    }
+
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.72).cgColor
-            layer?.borderColor = ChatPalette.seam.cgColor
+            layer?.borderColor = (hovered ? ChatPalette.ink.withAlphaComponent(0.65) : DeskPetTheme.Palette.border).cgColor
+            thumbBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            for pill in pills { pill.view.layer?.backgroundColor = pill.color.cgColor }
         }
     }
 
+    private func setupAccessibility() {
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        var parts = ["B 站视频：\(video.title)", video.tier.rawValue]
+        if !video.upName.isEmpty { parts.append("UP 主 \(video.upName)") }
+        if !video.durationText.isEmpty { parts.append("时长 \(video.durationText)") }
+        setAccessibilityLabel(parts.joined(separator: "，"))
+        setAccessibilityHelp("在浏览器打开")
+    }
+
+    private func open() {
+        guard let url = video.webURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard video.webURL != nil else { return false }
+        open()
+        return true
+    }
+
+    // Keyboard: focusable with Full Keyboard Access (like native buttons); Space / Return opens.
+    override var acceptsFirstResponder: Bool { NSApp.isFullKeyboardAccessEnabled }
+    override var canBecomeKeyView: Bool { NSApp.isFullKeyboardAccessEnabled }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty, [49, 36, 76].contains(event.keyCode) {
+            open()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: DeskPetTheme.Radius.sm, yRadius: DeskPetTheme.Radius.sm).fill()
+    }
+
     private func setupUI() {
-        let thumbBox = NSView()
         thumbBox.wantsLayer = true
-        thumbBox.layer?.cornerRadius = 6
+        thumbBox.layer?.cornerRadius = DeskPetTheme.Radius.xs
         thumbBox.layer?.cornerCurve = .continuous
         thumbBox.layer?.masksToBounds = true
-        thumbBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
         thumbBox.translatesAutoresizingMaskIntoConstraints = false
 
         thumbView.imageScaling = .scaleProportionallyUpOrDown
@@ -53,11 +103,9 @@ final class ChatBiliVideoCardView: NSView {
         placeholderIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .regular)
         placeholderIcon.translatesAutoresizingMaskIntoConstraints = false
         thumbBox.addSubview(placeholderIcon)
+        for view in [thumbView, placeholderIcon] { view.setAccessibilityElement(false) }
 
-        let tierLabel = makePill(
-            text: video.tier.rawValue,
-            bg: Self.tierColor(video.tier).withAlphaComponent(0.92)
-        )
+        let tierLabel = makePill(text: video.tier.rawValue, bg: DeskPetTheme.Palette.tier(video.tier))
         thumbBox.addSubview(tierLabel)
 
         var constraints: [NSLayoutConstraint] = [
@@ -136,8 +184,8 @@ final class ChatBiliVideoCardView: NSView {
         let box = NSView()
         box.wantsLayer = true
         box.layer?.cornerRadius = 4
-        box.layer?.backgroundColor = bg.cgColor
         box.translatesAutoresizingMaskIntoConstraints = false
+        pills.append((box, bg))
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 9.5, weight: .semibold)
         label.textColor = .white
@@ -152,16 +200,9 @@ final class ChatBiliVideoCardView: NSView {
         return box
     }
 
-    private static func tierColor(_ tier: BiliVideoTier) -> NSColor {
-        switch tier {
-        case .worthWatching: return NSColor(red: 0.12, green: 0.62, blue: 0.36, alpha: 1)
-        case .okay: return NSColor(red: 0.18, green: 0.48, blue: 0.78, alpha: 1)
-        case .notWorth: return NSColor.secondaryLabelColor
-        }
-    }
-
     private func loadCover() {
-        guard !video.coverURL.isEmpty else { return }
+        guard !coverRequested, !video.coverURL.isEmpty else { return }
+        coverRequested = true
         BiliCoverCache.shared.fetchThumbnail(for: video.coverURL) { [weak self] image in
             guard let self, let image else { return }
             self.thumbView.image = Self.centerCropped(image, targetSize: NSSize(width: 224, height: 136))
@@ -181,12 +222,11 @@ final class ChatBiliVideoCardView: NSView {
             width: drawW,
             height: drawH
         )
-        let result = NSImage(size: targetSize)
-        result.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        source.draw(in: drawRect, from: NSRect(origin: .zero, size: srcSize), operation: .copy, fraction: 1.0)
-        result.unlockFocus()
-        return result
+        return NSImage(size: targetSize, flipped: false) { _ in
+            NSGraphicsContext.current?.imageInterpolation = .high
+            source.draw(in: drawRect, from: NSRect(origin: .zero, size: srcSize), operation: .copy, fraction: 1.0)
+            return true
+        }
     }
 
     override func updateTrackingAreas() {
@@ -202,18 +242,18 @@ final class ChatBiliVideoCardView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.borderColor = ChatPalette.ink.withAlphaComponent(0.65).cgColor
-        }
+        hovered = true
+        updateColors()
     }
 
     override func mouseExited(with event: NSEvent) {
+        hovered = false
         updateColors()
     }
 
     override func mouseUp(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(point), let url = video.webURL else { return }
-        NSWorkspace.shared.open(url)
+        guard bounds.contains(point) else { return }
+        open()
     }
 }

@@ -8,31 +8,22 @@ extension ChatPanel {
         avatar.imageScaling = .scaleProportionallyUpOrDown
         avatar.setAccessibilityElement(false)
         let heading = NSTextField(labelWithString: "大肥鱼的聊天框")
-        heading.font = NSFontManager.shared.convert(.speechBubbleText, toSize: 16)
+        heading.font = DeskPetTheme.Font.windowTitle
         heading.textColor = .white
-        bondBadge.font = .systemFont(ofSize: 11, weight: .medium)
+        bondBadge.font = DeskPetTheme.Font.caption
         bondBadge.textColor = NSColor(white: 1, alpha: 0.85)
         bondBadge.isHidden = true
-        latency.textColor = NSColor(white: 1, alpha: 0.9)
+        latency.textColor = DeskPetTheme.Palette.bannerForeground
         latency.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         latency.alignment = .right
         latency.toolTip = "到 DeepSeek API 的 HTTPS 往返时间，每 15 秒刷新"
-        let closeBtn = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭聊天框")!,
-                                target: self, action: #selector(closeChatPanel))
-        closeBtn.isBordered = false
-        closeBtn.contentTintColor = NSColor(white: 1, alpha: 0.88)
-        closeBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        let closeBtn = PetCloseButton(style: .banner, label: "关闭聊天框", target: self, action: #selector(closeChatPanel))
         closeBtn.toolTip = "收起聊天框（Esc / ⌘W）"
-        closeBtn.wantsLayer = true
-        closeBtn.layer?.cornerRadius = 11
-        closeBtn.layer?.backgroundColor = NSColor(white: 1, alpha: 0.16).cgColor
-        closeBtn.widthAnchor.constraint(equalToConstant: 22).isActive = true
-        closeBtn.heightAnchor.constraint(equalToConstant: 22).isActive = true
         let header = NSStackView(views: [avatar, heading, bondBadge, NSView(), latency, closeBtn])
         header.orientation = .horizontal
         header.heightAnchor.constraint(equalToConstant: 50).isActive = true
-        header.spacing = 7
-        header.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 10, right: 14)
+        header.spacing = DeskPetTheme.Spacing.sm
+        header.edgeInsets = NSEdgeInsets(top: 6, left: DeskPetTheme.Spacing.md, bottom: 10, right: 14)
         avatar.widthAnchor.constraint(equalToConstant: 32).isActive = true
         avatar.heightAnchor.constraint(equalToConstant: 32).isActive = true
         return header
@@ -121,7 +112,7 @@ extension ChatPanel {
         input.drawsBackground = false
         input.textContainerInset = NSSize(width: 2, height: 4)
         input.setAccessibilityLabel("消息")
-        input.toolTip = "回车发送，Shift + 回车换行，↑ / ↓ 回填历史消息；支持 /记住、/忘掉、/记忆"
+        input.toolTip = "回车发送，Shift + 回车换行，↑ / ↓ 回填历史消息；⌘+ / ⌘− 调整字号；支持 /记住、/忘掉、/记忆"
         input.delegate = self
         input.onReturn = { [weak self] in self?.sendInput() }
         input.onHistoryStep = { [weak self] delta in self?.stepInputHistory(delta) ?? false }
@@ -143,9 +134,9 @@ extension ChatPanel {
         let composer = NSBox()
         composer.boxType = .custom
         composer.borderWidth = 1
-        composer.borderColor = ChatPalette.seam
+        composer.borderColor = DeskPetTheme.Palette.border
         composer.fillColor = ChatPalette.rice
-        composer.cornerRadius = 12
+        composer.cornerRadius = DeskPetTheme.Radius.md
         composer.contentViewMargins = .zero
         let field = composer.contentView!
         for view in [editor, send] {

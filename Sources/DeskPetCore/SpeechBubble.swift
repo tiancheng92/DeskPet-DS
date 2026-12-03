@@ -2,6 +2,10 @@ import AppKit
 
 final class SpeechBubble: NSButton {
     var sourceIcon: NSImage?
+    /// Tallest text block before the bubble stops growing and truncates with an ellipsis.
+    static let maxTextHeight: CGFloat = 216
+    /// True when the last `fit` could not show the whole text (the bubble then ends with "…").
+    private(set) var isTruncated = false
     private let padding: CGFloat = 46
     private static let sharedParagraph: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
@@ -25,7 +29,10 @@ final class SpeechBubble: NSButton {
         setAccessibilityLabel(text)
         let width = min(desktop.width, min(390,max(84,ceil((text as NSString).size(withAttributes:attributes).width)+padding)))
         let height = textHeight(text,width:max(1,width-padding))
-        return CGSize(width:width,height:min(desktop.height,min(124,height)+34))
+        let shown = min(Self.maxTextHeight,height)
+        let size = CGSize(width:width,height:min(desktop.height,shown+34))
+        isTruncated = height > size.height-34+0.5
+        return size
     }
 
     func show(_ text: String, in panel: NSPanel, near pet: CGRect, desktop: CGRect) {
@@ -80,7 +87,7 @@ final class SpeechBubble: NSButton {
         let tailAtMin = above != isFlipped
         let body = bounds.insetBy(dx:2,dy:2)
         let box = CGRect(x:body.minX,y:body.minY+(tailAtMin ? 8 : 0),width:body.width,height:body.height-8)
-        let outline = CGPath(roundedRect:box,cornerWidth:15,cornerHeight:15,transform:nil)
+        let outline = CGPath(roundedRect:box,cornerWidth:DeskPetTheme.Radius.lg,cornerHeight:DeskPetTheme.Radius.lg,transform:nil)
         let y = tailAtMin ? box.minY : box.maxY
         let tip = CGMutablePath()
         tip.move(to:CGPoint(x:tipX-8,y:y+(tailAtMin ? 2 : -2)))

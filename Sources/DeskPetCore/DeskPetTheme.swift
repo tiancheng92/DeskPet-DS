@@ -215,3 +215,91 @@ struct PetCloseButtonView: View {
         .help(label)
     }
 }
+
+// MARK: - Fades for windows whose `isVisible` must flip synchronously
+
+@MainActor
+private enum DeskPetFadeGhosts {
+    static var live: [ObjectIdentifier: NSWindow] = [:]
+}
+
+@MainActor
+extension NSWindow {
+    /// `deskPetFadeIn` for windows that override their own ordering method (e.g. `makeKeyAndOrderFront`),
+    /// so the override can run `super` inside `orderFront` without recursing.
+    func deskPetFadeIn(ordering orderFront: () -> Void) {
+        deskPetDropFadeGhost()
+        let animate = !DeskPetTheme.Motion.reduceMotion && !isVisible
+        if animate { alphaValue = 0 }
+        orderFront()
+        guard animate else { alphaValue = 1; return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = DeskPetTheme.Motion.fadeIn
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            animator().alphaValue = 1
+        }
+    }
+
+    /// Orders the window out *immediately* — `isVisible` is false on return, as callers and the self-test
+    /// expect — while a throwaway snapshot fades away in its place (instant when Reduce Motion is on).
+    func deskPetOrderOutFading() {
+        deskPetBeginFadeGhost()
+        orderOut(nil)
+    }
+
+    /// Places a snapshot of the window right above it and fades the snapshot out. Call this immediately
+    /// before ordering the window out (useful inside an `orderOut` override that must call `super`).
+    @discardableResult
+    func deskPetBeginFadeGhost() -> Bool {
+        deskPetDropFadeGhost()
+        guard isVisible, alphaValue > 0.01, !DeskPetTheme.Motion.reduceMotion,
+              let view = contentView, view.bounds.width >= 1, view.bounds.height >= 1,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let image = NSImage(size: view.bounds.size)
+        image.addRepresentation(rep)
+        let rect = convertToScreen(view.convert(view.bounds, to: nil))
+        let ghost = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        ghost.isOpaque = false
+        ghost.backgroundColor = .clear
+        ghost.hasShadow = hasShadow
+        ghost.ignoresMouseEvents = true
+        ghost.isReleasedWhenClosed = false
+        ghost.hidesOnDeactivate = false
+        ghost.level = level
+        ghost.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
+        ghost.setAccessibilityElement(false)
+        let imageView = NSImageView(frame: NSRect(origin: .zero, size: rect.size))
+        imageView.image = image
+        imageView.imageScaling = .scaleAxesIndependently
+        imageView.setAccessibilityElement(false)
+        if let layer = view.layer, layer.masksToBounds, layer.cornerRadius > 0 {
+            // Snapshots don't always honour the content view's rounded clip; re-apply it.
+            imageView.wantsLayer = true
+            imageView.layer?.cornerRadius = layer.cornerRadius
+            imageView.layer?.cornerCurve = layer.cornerCurve
+            imageView.layer?.masksToBounds = true
+        }
+        ghost.contentView = imageView
+        ghost.alphaValue = alphaValue
+        ghost.order(.above, relativeTo: windowNumber)
+        let key = ObjectIdentifier(self)
+        DeskPetFadeGhosts.live[key] = ghost
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = DeskPetTheme.Motion.fadeOut
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            ghost.animator().alphaValue = 0
+        }, completionHandler: {
+            MainActor.assumeIsolated {
+                ghost.orderOut(nil)
+                if DeskPetFadeGhosts.live[key] === ghost { DeskPetFadeGhosts.live[key] = nil }
+            }
+        })
+        return true
+    }
+
+    /// Removes a still-fading snapshot, e.g. because the real window is being shown again.
+    func deskPetDropFadeGhost() {
+        DeskPetFadeGhosts.live.removeValue(forKey: ObjectIdentifier(self))?.orderOut(nil)
+    }
+}

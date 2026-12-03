@@ -32,8 +32,13 @@ final class AgendaBubbles: NSPanel {
     func show(_ notices: [AgendaNotice], near pet: CGRect, desktop: CGRect, avoiding: CGRect? = nil, target: AnyObject, action: Selector) {
         lastPet = nil
         let origin = scroll.contentView.bounds.origin
+        guard !notices.isEmpty else {
+            // Snapshot the last rows for the fade before clearing them.
+            deskPetOrderOutFading()
+            rows.subviews.forEach { $0.removeFromSuperview() }
+            return
+        }
         rows.subviews.forEach { $0.removeFromSuperview() }
-        guard !notices.isEmpty else { orderOut(nil); return }
         var width: CGFloat = 0, height: CGFloat = 0
         for notice in notices {
             let button = SpeechBubble()
@@ -54,7 +59,8 @@ final class AgendaBubbles: NSPanel {
         position(near:pet,desktop:desktop,avoiding:avoiding)
         scroll.contentView.scroll(to:scroll.contentView.constrainBoundsRect(CGRect(origin:origin,size:scroll.contentSize)).origin)
         scroll.reflectScrolledClipView(scroll.contentView)
-        orderFrontRegardless()
+        deskPetDropFadeGhost()
+        deskPetFadeIn()
     }
 
     func position(near pet: CGRect, desktop: CGRect, avoiding other: CGRect? = nil) {
