@@ -85,7 +85,9 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     var focusRemainingText: String?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var biliCoverTrimTask: Task<Void, Never>?
-    private var savePositionTask: Task<Void, Never>?
+    private var positionDirty = false
+    private var lastPetMoveAt: TimeInterval = 0
+    private var lastSavedPosition: Data?
     private var desktopClickMonitor: Any?
     private var desktopSummon = DesktopSummonTracker()
 
@@ -221,24 +223,22 @@ final class DeskPet: NSObject, NSApplicationDelegate {
 
     @objc private func handlePetMoved() {
         positionAgenda()
-        scheduleSavePosition()
+        // didMove fires at display rate while walking or dragging; just mark the position dirty here.
+        positionDirty = true
+        lastPetMoveAt = ProcessInfo.processInfo.systemUptime
     }
 
-    private func scheduleSavePosition() {
-        guard !testing, library?.rememberPosition == true else { return }
-        savePositionTask?.cancel()
-        savePositionTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(800))
-            guard !Task.isCancelled else { return }
-            self?.persistPetPositionNow()
-        }
+    /// Saves the remembered position once the pet has stood still for a second (checked from the 0.25 s tick).
+    private func savePositionIfSettled() {
+        guard ProcessInfo.processInfo.systemUptime - lastPetMoveAt >= 1, pet.activity != .walk, !pet.view.pressed else { return }
+        positionDirty = false
+        persistPetPositionNow()
     }
 
     private func persistPetPositionNow() {
-        guard !testing, library?.rememberPosition == true, let store, let saved = pet?.currentSavedPosition() else { return }
-        if let encoded = try? JSONEncoder().encode(saved) {
-            try? store.set(encoded, for: "pet.lastPosition.v1")
-        }
+        guard !testing, library?.rememberPosition == true, let store, let saved = pet?.currentSavedPosition(),
+              let encoded = try? JSONEncoder().encode(saved), encoded != lastSavedPosition else { return }
+        if (try? store.set(encoded, for: "pet.lastPosition.v1")) != nil { lastSavedPosition = encoded }
     }
 
     @objc private func handlePetScreenChanged() {
@@ -356,6 +356,7 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     }
 
     func tick() {
+        if positionDirty { savePositionIfSettled() }
         if petHidden { return }
         if pet.systemResting {
             if pet.activity != .sleep { pet.tick() }
