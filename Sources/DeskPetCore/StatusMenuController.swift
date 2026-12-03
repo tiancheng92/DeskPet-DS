@@ -33,9 +33,15 @@ final class StatusMenuController {
         NSApp.mainMenu = mainMenu
     }
 
+    /// Plain template symbols so AppKit inverts them with the highlighted row (palette-tinted symbols stay blue on blue).
+    static func menuSymbol(_ name: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        image?.isTemplate = true
+        return image
+    }
+
     private static func decorate(_ item: NSMenuItem, with name: String) {
-        item.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(
-            NSImage.SymbolConfiguration(paletteColors: [ChatPalette.ink]))
+        item.image = menuSymbol(name)
         if #available(macOS 27, *) { item.preferredImageVisibility = .visible }
     }
 
@@ -121,8 +127,8 @@ final class StatusMenuController {
         decorate(moreMenuItem, "switch.2")
         moreMenuItem.submenu = moreToggles
         menu.addItem(.separator())
-        let randomAction = entry(in: actions, "随机整活", nil, #selector(DeskPet.performRandomAction))
-        decorate(randomAction, "sparkles")
+        // Submenus are either fully decorated (更多开关) or plain text; 动作 stays plain like its group rows.
+        entry(in: actions, "随机整活", nil, #selector(DeskPet.performRandomAction))
         actions.addItem(.separator())
         for group in Activity.groups {
             let submenu = NSMenu(title: group)
