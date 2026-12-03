@@ -96,6 +96,16 @@ extension Pet {
         sprite.yScale = squash
     }
 
+    /// Whether SpriteKit overlays (hearts, sparkles, blink rings) are on screen besides `sprite`.
+    /// Bridging `scene.children` is memoized for the current display-link frame, so the renderer and the
+    /// frame-rate policy share one lookup per frame.
+    func sceneHasOverlay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        if let cached = overlayCheck, now >= cached.at, now - cached.at < 0.004 { return cached.value }
+        let value = (view.scene?.children.count ?? 0) > 1
+        overlayCheck = (now, value)
+        return value
+    }
+
     func displayWalk(pose: Double, tilt: CGFloat = 0) {
         let frame = Int(pose)
         display(walkClip, sample: walkClip.sample(forPose: frame, fraction: pose - Double(frame)), tilt: tilt)
@@ -134,8 +144,7 @@ extension Pet {
                     }
                 }
             }
-            let hasOverlay = (view.scene?.children.count ?? 0) > 1
-            if hasOverlay {
+            if sceneHasOverlay() {
                 if view.isPaused { view.isPaused = false }
             } else if skClearFrames > 0 {
                 // Keep SKView unpaused for 2 frames after hiding `sprite` so it renders a clean transparent

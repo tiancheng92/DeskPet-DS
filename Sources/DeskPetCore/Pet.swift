@@ -110,6 +110,10 @@ final class Pet {
     let metalView: MetalPetView?
     var lastMetalDraw: (clip: ObjectIdentifier, sample: Int, transform: MetalPetView.Transform)?
     var skClearFrames = 0
+    /// Per-frame memo of `view.scene.children.count > 1` (see `sceneHasOverlay`).
+    var overlayCheck: (at: TimeInterval, value: Bool)?
+    /// Per-frame memo of the frame-rate snapshot shared by the motion and render decisions.
+    var frameRateCache: (at: TimeInterval, screenMaximum: Int, state: PetFrameRateState)?
     var longDistanceBlinkEnabled: Bool
     var blinkTravel: BlinkTravel?
     var blinkArrivalSpawned = false
