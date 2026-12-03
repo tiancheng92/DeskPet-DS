@@ -52,8 +52,10 @@ extension ChatPanel {
     }
 
     func applyText(_ text: String, to label: NSTextField, isUser: Bool) {
-        let baseFont = Self.messageFont
-        if isUser {
+        let baseFont = scaledMessageFont
+        if let label = label as? ChatMessageLabel {
+            label.show(text, isUser: isUser, font: baseFont)
+        } else if isUser {
             label.font = baseFont
             label.stringValue = text
         } else {
@@ -62,6 +64,26 @@ extension ChatPanel {
             label.attributedStringValue = MarkdownRenderer.render(text, baseFont: baseFont)
         }
         label.setAccessibilityLabel((isUser ? "你" : "大肥鱼") + "：" + text)
+    }
+
+    /// Message labels currently in the transcript (for re-rendering at a new font size).
+    var messageLabels: [ChatMessageLabel] {
+        messages.arrangedSubviews.compactMap { row in
+            row.subviews.compactMap { $0 as? NSBox }.first?.contentView?.subviews.compactMap { $0 as? ChatMessageLabel }.first
+        }
+    }
+
+    /// Shows chat scrolled to `text` if it is already a displayed reply, otherwise appends it as a reply row.
+    func revealReply(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        contentView?.layoutSubtreeIfNeeded()
+        if let label = messageLabels.suffix(30).last(where: { !$0.isUser && $0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }),
+           let row = label.superview?.superview?.superview {
+            messages.scrollToVisible(row.frame)
+            return
+        }
+        append("大肥鱼", trimmed)
     }
 
     @MainActor
@@ -86,11 +108,11 @@ extension ChatPanel {
             button.font = .systemFont(ofSize: 11, weight: .medium)
             button.contentTintColor = ChatPalette.ink
             button.wantsLayer = true
-            button.layer?.cornerRadius = 7
+            button.layer?.cornerRadius = DeskPetTheme.Radius.xs
             button.layer?.cornerCurve = .continuous
             button.layer?.backgroundColor = ChatPalette.codePaper.cgColor
             button.layer?.borderWidth = 1
-            button.layer?.borderColor = ChatPalette.seam.cgColor
+            button.layer?.borderColor = DeskPetTheme.Palette.border.cgColor
             button.target = self
             button.action = #selector(copyCode)
             button.translatesAutoresizingMaskIntoConstraints = false
@@ -111,7 +133,7 @@ extension ChatPanel {
             super.viewDidChangeEffectiveAppearance()
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 button.layer?.backgroundColor = ChatPalette.codePaper.cgColor
-                button.layer?.borderColor = ChatPalette.seam.cgColor
+                button.layer?.borderColor = DeskPetTheme.Palette.border.cgColor
             }
         }
 
@@ -175,12 +197,10 @@ extension ChatPanel {
     ) -> (row: NSView, label: NSTextField, cards: NSStackView, cardsGap: NSLayoutConstraint, voice: ReplyVoiceButton?, copy: ReplyCopyButton?) {
         let user = name == "你"
         welcome.isHidden = true
-        let label = NSTextField(wrappingLabelWithString: "")
-        label.isSelectable = true
-        label.lineBreakMode = .byCharWrapping
-        applyText(text, to: label, isUser: user)
+        let label = ChatMessageLabel.make()
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
+        let blocks = label.blocks
 
         let cards = NSStackView()
         cards.orientation = .vertical
@@ -192,17 +212,21 @@ extension ChatPanel {
         let bubble = NSBox()
         bubble.boxType = .custom
         bubble.borderWidth = 1
-        bubble.borderColor = ChatPalette.seam
+        bubble.borderColor = DeskPetTheme.Palette.border
         bubble.fillColor = user ? ChatPalette.sky : ChatPalette.rice
-        bubble.cornerRadius = 11
+        bubble.cornerRadius = DeskPetTheme.Radius.md
         let row = NSView()
         bubble.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(bubble)
         bubble.contentView!.addSubview(label)
+        bubble.contentView!.addSubview(blocks)
         bubble.contentView!.addSubview(cards)
         bubble.contentViewMargins = .zero
         if prepend { messages.insertArrangedSubview(row, at: 0) } else { messages.addArrangedSubview(row) }
-        let cardsGap = cards.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 0)
+        let blocksGap = blocks.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 0)
+        label.blocksGap = blocksGap
+        applyText(text, to: label, isUser: user)
+        let cardsGap = cards.topAnchor.constraint(equalTo: blocks.bottomAnchor, constant: 0)
         NSLayoutConstraint.activate([
             row.widthAnchor.constraint(equalTo: messages.widthAnchor, constant: -28),
             bubble.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.86),
@@ -212,6 +236,9 @@ extension ChatPanel {
             label.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 11),
             label.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -11),
             label.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 8),
+            blocksGap,
+            blocks.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 11),
+            blocks.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -11),
             cardsGap,
             cards.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 11),
             cards.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -11),

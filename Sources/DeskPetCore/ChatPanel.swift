@@ -30,6 +30,18 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
     var attachments: [ChatAttachment] = [] { didSet { refreshAttachments() } }
     var submit: ((String) -> Void)?
     static let messageFont: NSFont = NSTextField(labelWithString: "").font ?? .deskPetUI
+    static let fontScaleRange: ClosedRange<CGFloat> = 0.85...1.4
+    /// Text size multiplier for messages and the input (⌘+ / ⌘− / ⌘0). Set it to restore a saved value;
+    /// keyboard changes are reported through `fontScaleChanged` so the app can persist them.
+    var chatFontScale: CGFloat = 1 {
+        didSet {
+            let clamped = min(Self.fontScaleRange.upperBound, max(Self.fontScaleRange.lowerBound, chatFontScale))
+            if clamped != chatFontScale { chatFontScale = clamped } // (no re-entrant didSet)
+            if oldValue != chatFontScale { applyFontScale() }
+        }
+    }
+    var fontScaleChanged: ((CGFloat) -> Void)?
+    let backdrop = ChatBackdropView()
     var pendingStreamText: String?
     var lastStreamFlush: TimeInterval = 0
     var streamFlushWork: DispatchWorkItem?
@@ -88,11 +100,11 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
         root.accept = { [weak self] board in self?.acceptAttachments(board) == true }
         input.accept = root.accept
         root.wantsLayer = true
-        root.layer?.cornerRadius = 16
+        root.layer?.cornerRadius = DeskPetTheme.Radius.window
         root.layer?.cornerCurve = .continuous
         root.layer?.masksToBounds = true
         root.layer?.borderWidth = 1
-        root.layer?.borderColor = ChatPalette.seam.withAlphaComponent(0.9).cgColor
+        root.layer?.borderColor = DeskPetTheme.Palette.border.cgColor
         root.onAppearanceChanged = { [weak self] in
             guard let self else { return }
             self.scrollBottomButton.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -115,11 +127,13 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
         let footerDivider = NSBox()
         footerDivider.boxType = .custom
         footerDivider.borderWidth = 0
-        footerDivider.fillColor = ChatPalette.seam.withAlphaComponent(0.45)
-        for v in [body, tide, header, footerDivider, footer] { v.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(v) }
+        footerDivider.fillColor = DeskPetTheme.Palette.borderSubtle
+        for v in [backdrop, body, tide, header, footerDivider, footer] { v.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(v) }
         let heightConstraint = composer.heightAnchor.constraint(equalToConstant: 68)
         composerHeight = heightConstraint
         NSLayoutConstraint.activate([
+            backdrop.leadingAnchor.constraint(equalTo: root.leadingAnchor), backdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            backdrop.topAnchor.constraint(equalTo: root.topAnchor), backdrop.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             tide.topAnchor.constraint(equalTo: header.topAnchor), tide.bottomAnchor.constraint(equalTo: header.bottomAnchor),
             tide.leadingAnchor.constraint(equalTo: header.leadingAnchor), tide.trailingAnchor.constraint(equalTo: header.trailingAnchor),
             header.topAnchor.constraint(equalTo: root.topAnchor),
@@ -148,6 +162,7 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshBackdrop),
                                                           name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         refreshInput()
+        refreshBackdrop()
     }
 
     deinit {
@@ -161,7 +176,9 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
         if frame.size != size { setContentSize(size) }
     }
 
-    @objc private func refreshBackdrop() { contentView?.needsDisplay = true }
+    @objc private func refreshBackdrop() {
+        backdrop.refresh(translucent: isKeyWindow && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+    }
 
     func windowDidBecomeKey(_ notification: Notification) { refreshBackdrop() }
     func windowDidResignKey(_ notification: Notification) { refreshBackdrop() }
@@ -173,7 +190,7 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
 
     override func makeKeyAndOrderFront(_ sender: Any?) {
         lastInputAt = ProcessInfo.processInfo.systemUptime
-        super.makeKeyAndOrderFront(sender)
+        deskPetFadeIn { super.makeKeyAndOrderFront(sender) }
         guard latencyTimer == nil, latencySession != nil else { return }
         latency.stringValue = "DeepSeek · 测量中"
         measureLatency()
@@ -243,7 +260,48 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
                 return true
             }
         }
+        if flags == .command || flags == [.command, .shift], let ch = event.charactersIgnoringModifiers {
+            switch ch {
+            case "=", "+": stepFontScale(1); return true
+            case "-", "_": stepFontScale(-1); return true
+            case "0" where flags == .command: stepFontScale(0); return true
+            default: break
+            }
+        }
         return super.performKeyEquivalent(with: event)
+    }
+
+    /// ⌘+ / ⌘− change the chat text size by one step, ⌘0 (`direction == 0`) resets it.
+    func stepFontScale(_ direction: Int) {
+        let step: CGFloat = 0.1
+        let next = direction == 0 ? 1 : ((chatFontScale + CGFloat(direction) * step) * 100).rounded() / 100
+        let previous = chatFontScale
+        chatFontScale = next
+        if chatFontScale != previous {
+            fontScaleChanged?(chatFontScale)
+        } else if direction != 0 {
+            NSSound.beep()
+        }
+    }
+
+    /// Message font at the current `chatFontScale` (exactly `messageFont` at 100%).
+    var scaledMessageFont: NSFont {
+        chatFontScale == 1 ? Self.messageFont : Self.messageFont.withSize((Self.messageFont.pointSize * chatFontScale * 2).rounded() / 2)
+    }
+
+    private func applyFontScale() {
+        let follow = scroll.documentVisibleRect.maxY >= messages.bounds.maxY - 24
+        let font = scaledMessageFont
+        input.font = chatFontScale == 1 ? .deskPetUI : NSFont.deskPetUI.withSize((NSFont.deskPetUI.pointSize * chatFontScale * 2).rounded() / 2)
+        placeholder.font = input.font
+        placeholder.sizeToFit()
+        for label in messageLabels {
+            applyText(label.sourceText, to: label, isUser: label.isUser)
+        }
+        thinkingRow?.label.font = font
+        refreshInput()
+        contentView?.layoutSubtreeIfNeeded()
+        if follow { scrollToBottom() }
     }
 
     @objc func closeChatPanel() {
@@ -262,6 +320,10 @@ final class ChatPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate, NSSoundDel
         latencyTask?.cancel()
         latencyTask = nil
         stopVoice()
+        if isVisible {
+            // Hide at once (callers check `isVisible` synchronously) and let a snapshot fade out in its place.
+            backdrop.withOpaqueTint { deskPetBeginFadeGhost() }
+        }
         super.orderOut(sender)
     }
 }
