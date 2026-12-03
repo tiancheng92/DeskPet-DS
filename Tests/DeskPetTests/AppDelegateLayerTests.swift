@@ -1,0 +1,54 @@
+import Foundation
+import CoreGraphics
+import Testing
+@testable import DeskPetCore
+
+@Suite("App delegate layer")
+struct AppDelegateLayerTests {
+    @Test func fullScreenWindowMatchingWithoutBridging() {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let row: [String: Any] = [
+            kCGWindowOwnerPID as String: pid_t(123),
+            kCGWindowLayer as String: 0,
+            kCGWindowNumber as String: UInt32(77),
+            kCGWindowBounds as String: CGRect(origin: .zero, size: screen.size).dictionaryRepresentation
+        ]
+        var smaller = row
+        smaller[kCGWindowNumber as String] = UInt32(78)
+        smaller[kCGWindowBounds as String] = CGRect(x: 0, y: 24, width: screen.width, height: screen.height - 24).dictionaryRepresentation
+        var menuLevel = row
+        menuLevel[kCGWindowLayer as String] = 24
+
+        #expect(fullScreenDisplay(rows: [row], pid: 123, screens: [screen]) == screen)
+        #expect(fullScreenDisplay(rows: [row], pid: 321, screens: [screen]) == nil)
+        #expect(fullScreenDisplay(rows: [smaller], pid: 123, screens: [screen]) == nil)
+        #expect(fullScreenDisplay(rows: [menuLevel], pid: 123, screens: [screen]) == nil)
+
+        let match = matchFullScreenWindow(in: [smaller, row] as NSArray, pid: 123, screens: [screen])
+        #expect(match == FullScreenWindow(screen: screen, windowID: 77, bounds: CGRect(origin: .zero, size: screen.size)))
+        #expect(matchFullScreenWindow(in: [row] as NSArray, pid: 123, screens: []) == nil)
+    }
+
+    @Test func desktopSummonQueriesWindowsOnlyForCompletedGesture() {
+        var tracker = DesktopSummonTracker()
+        let spot = CGPoint(x: 300, y: 200)
+        var queries = 0
+        func click(_ now: TimeInterval, empty: Bool) -> CGPoint? {
+            tracker.recordDesktopClick(at: spot, now: now) {
+                queries += 1
+                return empty
+            }
+        }
+        for i in 0..<4 { #expect(click(1 + Double(i) * 0.2, empty: true) == nil) }
+        #expect(queries == 0)
+        // The fifth click lands on a window: no summon, and no cooldown afterwards.
+        #expect(click(1.8, empty: false) == nil)
+        #expect(queries == 1)
+        for i in 0..<4 { #expect(click(2 + Double(i) * 0.2, empty: true) == nil) }
+        #expect(click(2.8, empty: true) == spot)
+        #expect(queries == 2)
+        // A successful summon still starts the cooldown.
+        for i in 0..<5 { #expect(click(3 + Double(i) * 0.1, empty: true) == nil) }
+        #expect(queries == 2)
+    }
+}

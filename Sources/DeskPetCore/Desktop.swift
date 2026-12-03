@@ -95,19 +95,48 @@ func dailyWalkY(in area: CGRect, height: CGFloat, roll: Int = .random(in: 0..<10
     return range.lowerBound + unit * (range.upperBound - range.lowerBound)
 }
 
+/// A window of the frontmost app that exactly covers one display.
+struct FullScreenWindow: Equatable, Sendable {
+    let screen: CGRect
+    let windowID: CGWindowID
+    /// WindowServer (top-left origin) bounds, compared against cheap single-window probes.
+    let bounds: CGRect
+}
+
+private func windowBounds(_ row: NSDictionary) -> CGRect? {
+    guard let bounds = row[kCGWindowBounds] as? NSDictionary else { return nil }
+    return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+}
+
 // WindowServer uses top-left screen coordinates; AppKit uses bottom-left.
 func fullScreenDisplay(rows: [[String: Any]], pid: pid_t, screens: [CGRect]) -> CGRect? {
+    matchFullScreenWindow(in: rows as NSArray, pid: pid, screens: screens)?.screen
+}
+
+/// Scans a raw `CGWindowListCopyWindowInfo` result without bridging every row into a Swift dictionary.
+func matchFullScreenWindow(in list: NSArray, pid: pid_t, screens: [CGRect]) -> FullScreenWindow? {
     guard let top = screens.first?.maxY else { return nil }
-    for row in rows {
-        guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
-              let layer = row[kCGWindowLayer as String] as? Int, layer >= 0, layer < NSWindow.Level.mainMenu.rawValue,
-              let bounds = row[kCGWindowBounds as String] as? [String: Any],
-              let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.width > 1 else { continue }
+    for case let row as NSDictionary in list {
+        guard (row[kCGWindowOwnerPID] as? NSNumber)?.int32Value == pid,
+              let layer = (row[kCGWindowLayer] as? NSNumber)?.intValue, layer >= 0, layer < NSWindow.Level.mainMenu.rawValue,
+              let rect = windowBounds(row), rect.width > 1 else { continue }
         let frame = CGRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height)
         if let screen = screens.first(where: { abs($0.minX - frame.minX) <= 1 && abs($0.minY - frame.minY) <= 1 &&
-            abs($0.maxX - frame.maxX) <= 1 && abs($0.maxY - frame.maxY) <= 1 }) { return screen }
+            abs($0.maxX - frame.maxX) <= 1 && abs($0.maxY - frame.maxY) <= 1 }) {
+            let id = (row[kCGWindowNumber] as? NSNumber)?.uint32Value ?? kCGNullWindowID
+            return FullScreenWindow(screen: screen, windowID: id, bounds: rect)
+        }
     }
     return nil
+}
+
+/// WindowServer bounds of one on-screen window (an O(1) query), or nil once it is gone or hidden.
+func onScreenWindowBounds(id: CGWindowID) -> CGRect? {
+    guard id != kCGNullWindowID,
+          let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as NSArray?,
+          let row = list.firstObject as? NSDictionary,
+          (row[kCGWindowIsOnscreen] as? NSNumber)?.boolValue == true else { return nil }
+    return windowBounds(row)
 }
 
 /// Detects 5 consecutive clicks on empty desktop space to summon an idle pet to the clicked spot.
@@ -125,6 +154,15 @@ struct DesktopSummonTracker: Sendable {
     mutating func reset() {
         count = 0
         lastClickAt = -.infinity
+    }
+
+    /// Counts the click first and only runs the (window-list backed) `isEmptyDesktop` check once the gesture completes.
+    /// A rejected final click clears the streak without starting the cooldown.
+    mutating func recordDesktopClick(at point: CGPoint, now: TimeInterval, confirm isEmptyDesktop: () -> Bool) -> CGPoint? {
+        guard let target = recordDesktopClick(at: point, now: now) else { return nil }
+        if isEmptyDesktop() { return target }
+        cooldownUntil = -.infinity
+        return nil
     }
 
     mutating func recordDesktopClick(at point: CGPoint, now: TimeInterval) -> CGPoint? {
