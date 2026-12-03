@@ -70,7 +70,7 @@ struct BiliScrollSettingsPane: View {
                         onRunToggle()
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(manager.isRunning ? .orange : Color(nsColor: ChatPalette.ocean))
+                    .tint(Color(nsColor: manager.isRunning ? DeskPetTheme.Palette.warningBadge : ChatPalette.ocean))
 
                     Button("视频墙") { onOpenWall() }
                         .buttonStyle(.bordered)

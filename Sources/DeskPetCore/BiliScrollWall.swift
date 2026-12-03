@@ -133,7 +133,7 @@ private struct BiliCoverThumbnailView: View {
                 }
             }
             .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm))
             .onAppear { cache.loadIfNeeded(urlString) }
             .onChange(of: urlString) { cache.loadIfNeeded(urlString) }
     }
@@ -279,7 +279,7 @@ struct BiliScrollWallView: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("大肥鱼刷过的 B 站")
-                    .font(Font(NSFontManager.shared.convert(.speechBubbleText, toSize: 20)))
+                    .font(Font(DeskPetTheme.Font.title(20)))
                     .foregroundStyle(Color(nsColor: ChatPalette.ink))
                 Text("共 \(total) 条记录 · 值得看 \(worthTotal) 条 · \(manager.isLoggedIn ? (manager.credential?.username ?? "已登录") : "未登录")")
                     .font(.caption)
@@ -290,7 +290,7 @@ struct BiliScrollWallView: View {
                 onRunToggle()
             }
             .buttonStyle(.borderedProminent)
-            .tint(manager.isRunning ? .orange : Color(nsColor: ChatPalette.ocean))
+            .tint(Color(nsColor: manager.isRunning ? DeskPetTheme.Palette.warningBadge : ChatPalette.ocean))
 
             Button("设置…") {
                 onOpenSettings()
@@ -313,9 +313,9 @@ struct BiliScrollWallView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color(nsColor: ChatPalette.sky).opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(Color(nsColor: ChatPalette.sky).opacity(0.45), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous)
                 .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.75), lineWidth: 1)
                 .allowsHitTesting(false)
         }
@@ -392,9 +392,9 @@ struct BiliScrollWallView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color(nsColor: ChatPalette.codePaper).opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(Color(nsColor: ChatPalette.codePaper).opacity(0.75), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: DeskPetTheme.Radius.sm, style: .continuous)
                 .strokeBorder(Color(nsColor: ChatPalette.seam).opacity(0.65), lineWidth: 1)
                 .allowsHitTesting(false)
         }
@@ -411,11 +411,7 @@ private struct BiliVideoCard: View {
     let onDelete: () -> Void
 
     private var tierColor: Color {
-        switch video.tier {
-        case .worthWatching: return Color(red: 0.12, green: 0.62, blue: 0.36)
-        case .okay: return Color(red: 0.18, green: 0.48, blue: 0.78)
-        case .notWorth: return Color.secondary
-        }
+        Color(nsColor: DeskPetTheme.Palette.tier(video.tier))
     }
 
     var body: some View {
@@ -425,29 +421,33 @@ private struct BiliVideoCard: View {
                     BiliCoverThumbnailView(urlString: video.coverURL)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("在浏览器打开「\(video.title)」")
 
                 HStack(spacing: 4) {
                     Text(video.tier.rawValue)
-                        .font(.caption2.weight(.semibold))
+                        .font(Font(DeskPetTheme.Font.badge))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(tierColor.opacity(0.92), in: Capsule())
+                        .background(tierColor, in: Capsule())
+                        .accessibilityLabel("档位：\(video.tier.rawValue)")
 
                     if video.status == .commented {
                         Text("已评")
-                            .font(.caption2.weight(.semibold))
+                            .font(Font(DeskPetTheme.Font.badge))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.9), in: Capsule())
+                            .background(Color(nsColor: DeskPetTheme.Palette.warningBadge), in: Capsule())
+                            .accessibilityLabel("已评论")
                     } else if video.status == .skipped {
                         Text("跳过")
-                            .font(.caption2.weight(.semibold))
+                            .font(Font(DeskPetTheme.Font.badge))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.gray.opacity(0.85), in: Capsule())
+                            .background(Color(nsColor: DeskPetTheme.Palette.neutralBadge), in: Capsule())
+                            .accessibilityLabel("已跳过")
                     }
 
                     Spacer()
@@ -458,7 +458,7 @@ private struct BiliVideoCard: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                            .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.xs))
                     }
                 }
                 .padding(6)
@@ -516,9 +516,9 @@ private struct BiliVideoCard: View {
             }
         }
         .padding(10)
-        .background(Color(nsColor: ChatPalette.rice), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color(nsColor: ChatPalette.rice), in: RoundedRectangle(cornerRadius: DeskPetTheme.Radius.md, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: DeskPetTheme.Radius.md, style: .continuous)
                 .strokeBorder(
                     isHovered ? Color(nsColor: ChatPalette.ocean).opacity(0.85) : Color(nsColor: ChatPalette.seam).opacity(0.85),
                     lineWidth: isHovered ? 1.5 : 1
