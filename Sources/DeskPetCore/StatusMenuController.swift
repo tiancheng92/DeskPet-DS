@@ -162,13 +162,9 @@ final class StatusMenuController {
     }
 
     func setFocusRemaining(_ remaining: String?, isBreak: Bool) {
-        if let remaining {
-            focusMenuItem?.title = (isBreak ? "休息中 · " : "专注中 · ") + remaining
-            stopFocusItem?.isEnabled = true
-        } else {
-            focusMenuItem?.title = "专注番茄钟"
-            stopFocusItem?.isEnabled = false
-        }
+        let title = remaining.map { (isBreak ? "休息中 · " : "专注中 · ") + $0 } ?? "专注番茄钟"
+        if let focusMenuItem, focusMenuItem.title != title { focusMenuItem.title = title }
+        if let stopFocusItem, stopFocusItem.isEnabled != (remaining != nil) { stopFocusItem.isEnabled = remaining != nil }
     }
 
     func updateWindowPerch(following: Bool) {
@@ -176,36 +172,52 @@ final class StatusMenuController {
         windowPerchItem?.state = following ? .on : .off
     }
 
+    private enum Badge: Equatable {
+        case logo(petHidden: Bool)
+        case focus(String, isBreak: Bool)
+        case bili
+
+        var showsText: Bool {
+            if case .logo = self { return false }
+            return true
+        }
+    }
+
+    private var badge: Badge?
+    private static let focusAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+        .foregroundColor: NSColor.labelColor
+    ]
+    private static let biliAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .foregroundColor: NSColor.labelColor
+    ]
+
+    /// Called every second while a focus timer runs; touches the status item only when the visible badge changes.
     func updateBadge(focusRemaining: String?, isBreak: Bool, biliRunning: Bool, petHidden: Bool) {
         guard let button = statusItem?.button else { return }
-        if let remaining = focusRemaining {
-            let prefix = isBreak ? " 休 " : " "
-            statusItem.length = NSStatusItem.variableLength
-            button.imagePosition = .imageLeading
-            button.attributedTitle = NSAttributedString(
-                string: prefix + remaining,
-                attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
-                    .foregroundColor: NSColor.labelColor
-                ]
-            )
+        let next: Badge = if let focusRemaining { .focus(focusRemaining, isBreak: isBreak) }
+            else if biliRunning { .bili }
+            else { .logo(petHidden: petHidden) }
+        guard next != badge else { return }
+        let layoutChanged = badge?.showsText != next.showsText
+        badge = next
+        if layoutChanged {
+            statusItem.length = next.showsText ? NSStatusItem.variableLength : NSStatusItem.squareLength
+            button.imagePosition = next.showsText ? .imageLeading : .imageOnly
+        }
+        switch next {
+        case .focus(let remaining, let isBreak):
+            button.attributedTitle = NSAttributedString(string: (isBreak ? " 休 " : " ") + remaining, attributes: Self.focusAttributes)
             button.toolTip = isBreak ? "蓝色大肥鱼 · 休息剩余 \(remaining)" : "蓝色大肥鱼 · 专注剩余 \(remaining)"
-        } else if biliRunning {
-            statusItem.length = NSStatusItem.variableLength
-            button.imagePosition = .imageLeading
-            button.attributedTitle = NSAttributedString(
-                string: " 刷B",
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-                    .foregroundColor: NSColor.labelColor
-                ]
-            )
+        case .bili:
+            button.attributedTitle = NSAttributedString(string: " 刷B", attributes: Self.biliAttributes)
             button.toolTip = "蓝色大肥鱼 · 正在后台刷 B 站"
-        } else {
-            statusItem.length = NSStatusItem.squareLength
-            button.title = ""
-            button.attributedTitle = NSAttributedString(string: "")
-            button.imagePosition = .imageOnly
+        case .logo(let petHidden):
+            if layoutChanged {
+                button.title = ""
+                button.attributedTitle = NSAttributedString(string: "")
+            }
             button.toolTip = petHidden ? "蓝色大肥鱼（已隐藏）" : "蓝色大肥鱼"
         }
     }
