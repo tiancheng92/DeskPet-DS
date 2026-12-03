@@ -92,6 +92,8 @@ final class ExtensionLibrary: ObservableObject {
     // which never call the hooks back. When the user flips a switch in settings, the pane updates the
     // value optimistically and calls the hook; the app applies it and mirrors the real state back
     // (e.g. Chrome watching stays off when screen-recording permission is denied).
+    // `DeskPet.getLibrary()` wires the reminder, DeepSeek-key and store-error hooks; the chat font
+    // scale hook stays nil (and the slider disabled) until the chat window supports scaling.
 
     /// 「陪看 Chrome 画中画」.
     @Published private(set) var chromeWatch = false

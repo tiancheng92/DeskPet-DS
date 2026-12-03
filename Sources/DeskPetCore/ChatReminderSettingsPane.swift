@@ -11,6 +11,7 @@ struct ChatReminderSettingsPane: View {
 
     var body: some View {
         let hasKey = library.biliHasAPIKey?() ?? false
+        let canScaleFont = library.onChatFontScaleChange != nil
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 DeskPetSettingsCard(title: "陪看与提醒", symbol: "bell.and.waves.left.and.right") {
@@ -38,6 +39,7 @@ struct ChatReminderSettingsPane: View {
                             )
                             .accessibilityLabel("聊天字号")
                             .accessibilityValue(percent(library.chatFontScale))
+                            .disabled(!canScaleFont)
                             Text("大")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -47,13 +49,15 @@ struct ChatReminderSettingsPane: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(library.chatFontScale == 1)
+                            .disabled(!canScaleFont || library.chatFontScale == 1)
                         }
                         Text("示例：今天也要好好吃饭哦～")
                             .font(.system(size: NSFont.systemFontSize * library.chatFontScale))
                             .foregroundStyle(Color(nsColor: ChatPalette.ink))
                             .accessibilityHidden(true)
-                        Text("调整聊天框里消息和输入框的文字大小（\(percent(ExtensionLibrary.chatFontScaleRange.lowerBound)) – \(percent(ExtensionLibrary.chatFontScaleRange.upperBound))）。")
+                        Text(canScaleFont
+                             ? "调整聊天框里消息和输入框的文字大小（\(percent(ExtensionLibrary.chatFontScaleRange.lowerBound)) – \(percent(ExtensionLibrary.chatFontScaleRange.upperBound))）。"
+                             : "聊天字号调节暂未开放。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
