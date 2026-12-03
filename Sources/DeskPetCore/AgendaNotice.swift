@@ -64,11 +64,57 @@ struct AgendaInbox: Codable, Sendable {
     }
 }
 
+/// Reads EventKit only when something can change the answer: the store changed, the next notice is about to
+/// trigger, or the slow fallback refresh elapsed. The app's 15 s timer just asks `isDue()`.
 @MainActor
 final class AgendaMonitor {
+    /// How far ahead notices are fetched so the next trigger can be scheduled precisely.
+    nonisolated static let lookahead: TimeInterval = 3600
+    /// Upper bound between reads (covers day rollover, permission changes and missed store notifications).
+    nonisolated static let fallbackRefresh: TimeInterval = 600
+
     private let events = AgendaQuery.sharedStore
     private var reading = false
     private var requested = Set<EKEntityType>()
+    private var changes = 0
+    private var timer: Timer?
+    private var storeObserver: NSObjectProtocol?
+    private(set) var nextCheck = Date.distantPast
+    /// Called when a scheduled moment arrives or the store changed; the app runs its guarded `checkAgenda()`.
+    var onDue: (@MainActor () -> Void)?
+
+    func isDue(now: Date = Date()) -> Bool { now >= nextCheck }
+
+    func startObserving() {
+        guard storeObserver == nil else { return }
+        storeObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: events, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.storeChanged() }
+        }
+    }
+
+    private func storeChanged() {
+        changes += 1
+        nextCheck = .distantPast
+        // Calendar syncs post bursts of changes; coalesce them into one read.
+        schedule(at: Date().addingTimeInterval(2))
+    }
+
+    private func schedule(at date: Date) {
+        timer?.invalidate()
+        let next = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onDue?() }
+        }
+        next.tolerance = 1
+        RunLoop.main.add(next, forMode: .common)
+        timer = next
+    }
+
+    /// The earliest future trigger among `notices`, capped by the fallback refresh.
+    nonisolated static func nextCheck(after now: Date, notices: [AgendaNotice], fallback: TimeInterval = fallbackRefresh) -> Date {
+        let latest = now.addingTimeInterval(fallback)
+        guard let upcoming = notices.lazy.map(\.trigger).filter({ $0 > now }).min() else { return latest }
+        return min(upcoming, latest)
+    }
 
     private func authorized(_ entity: EKEntityType) async -> Bool {
         if EKEventStore.authorizationStatus(for: entity) == .fullAccess { return true }
@@ -80,11 +126,12 @@ final class AgendaMonitor {
         guard !reading else { return }
         reading = true
         defer { reading = false }
+        let changesBefore = changes
         let canReadEvents = await authorized(.event)
         let canReadReminders = await authorized(.reminder)
         let now = Date(), calendar = Calendar.current
         let start = calendar.startOfDay(for: now)
-        let end = now.addingTimeInterval(301)
+        let end = now.addingTimeInterval(max(301, Self.lookahead))
         var notices: [AgendaNotice] = []
         if canReadEvents {
             let predicate = events.predicateForEvents(withStart: min(start, now.addingTimeInterval(-300)), end: end, calendars: nil)
@@ -104,6 +151,10 @@ final class AgendaMonitor {
             else { unavailable.append("提醒事项") }
         } else { unavailable.append("提醒事项") }
         let status = unavailable.isEmpty ? "日程提前 5 分钟，待办到点提醒" : "暂时无法读取" + unavailable.joined(separator: "和") + "，请检查系统权限。"
+        if changes == changesBefore {
+            nextCheck = Self.nextCheck(after: Date(), notices: notices)
+            schedule(at: nextCheck)
+        }
         present(notices, status)
     }
 }

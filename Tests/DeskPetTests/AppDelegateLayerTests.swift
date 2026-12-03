@@ -63,3 +63,21 @@ extension AppDelegateLayerTests {
         #expect(WeatherWatch.retryDelay(afterFailures: 1000) == 1800)
     }
 }
+
+extension AgendaAndAttendanceTests {
+    @Test func agendaSchedulesNextReadAtUpcomingTrigger() {
+        let calendar = Calendar(identifier: .gregorian)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let meeting = AgendaNotice(id: "m", title: "会议", date: now.addingTimeInterval(800), allDay: false, event: true, calendar: calendar)
+        let todo = AgendaNotice(id: "t", title: "交稿", date: now.addingTimeInterval(400), allDay: false, event: false, calendar: calendar)
+        let past = AgendaNotice(id: "p", title: "早会", date: now.addingTimeInterval(-60), allDay: false, event: true, calendar: calendar)
+        // Events wake 5 minutes before they start, reminders at their due time; already-triggered notices are ignored.
+        #expect(AgendaMonitor.nextCheck(after: now, notices: [meeting, past]) == now.addingTimeInterval(500))
+        #expect(AgendaMonitor.nextCheck(after: now, notices: [meeting, todo, past]) == now.addingTimeInterval(400))
+        // Nothing upcoming (or far away): fall back to the slow refresh.
+        #expect(AgendaMonitor.nextCheck(after: now, notices: [past]) == now.addingTimeInterval(AgendaMonitor.fallbackRefresh))
+        let later = AgendaNotice(id: "l", title: "晚会", date: now.addingTimeInterval(7200), allDay: false, event: true, calendar: calendar)
+        #expect(AgendaMonitor.nextCheck(after: now, notices: [later]) == now.addingTimeInterval(AgendaMonitor.fallbackRefresh))
+        #expect(AgendaMonitor.lookahead > AgendaMonitor.fallbackRefresh + 300)
+    }
+}

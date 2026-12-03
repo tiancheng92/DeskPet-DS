@@ -187,15 +187,18 @@ final class DeskPet: NSObject, NSApplicationDelegate {
             timer.tolerance = 3
             RunLoop.main.add(timer, forMode: .common)
             periodicTimer = timer
+            agendaMonitor.onDue = { [weak self] in self?.checkAgenda() }
+            agendaMonitor.startObserving()
             periodicCheck(includeBilibili: false)
         }
     }
 
-    /// The slow (15 s) housekeeping timer. Agenda, birthday and weather wait while the system rests;
+    /// The slow (15 s) housekeeping timer. EventKit is read only when `AgendaMonitor` says a notice may be due
+    /// (it also fires its own one-shot timer). Agenda, birthday and weather wait while the system rests;
     /// Bilibili schedule/DM polling keeps its own cadence.
     func periodicCheck(includeBilibili: Bool = true) {
         if !pet.systemResting {
-            checkAgenda()
+            if agendaMonitor.isDue() { checkAgenda() }
             checkBirthday()
             if let enabled = library?.weatherEnabled {
                 weatherWatch.refreshIfNeeded(enabled: enabled)
