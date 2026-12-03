@@ -124,6 +124,18 @@ private actor BiliRunAccumulator {
         }
     }
 
+    /// Seen/skip rows whose immediate write failed; retried in one batch when the run ends so they are not re-recommended.
+    private var pendingWrites: [String: BiliSeenVideo] = [:]
+
+    func queuePendingWrite(_ video: BiliSeenVideo) { pendingWrites[video.bvid] = video }
+
+    func clearPendingWrite(_ bvid: String) { pendingWrites[bvid] = nil }
+
+    func drainPendingWrites() -> [BiliSeenVideo] {
+        defer { pendingWrites.removeAll() }
+        return pendingWrites.values.sorted { $0.createdAt < $1.createdAt }
+    }
+
     func noteToolSuccess() { consecutiveErrors = 0 }
 
     func noteToolFailure() -> Int {
@@ -219,6 +231,27 @@ enum BiliScrollRunner {
         let acc = BiliRunAccumulator(excludedBVIDs: excludedBVIDs, recentComments: recentComments)
         let today = BiliMarkdownExporter.dateString(now)
         let startedAt = now
+
+        // Writes a seen/skip row now; on failure logs once and queues it for the end-of-run batch retry.
+        let persistSeen: @Sendable (BiliSeenVideo) async -> Void = { record in
+            do {
+                try await MainActor.run { try store.upsertBiliSeenVideo(record) }
+                await acc.clearPendingWrite(record.bvid)
+            } catch {
+                await acc.queuePendingWrite(record)
+                await onProgress("记录 \(record.bvid) 写入本地失败，本轮结束时重试：\(error.localizedDescription)")
+            }
+        }
+        // Retries queued rows in a single transaction; called on every exit path once tools can no longer run.
+        func flushPendingSeen() async {
+            let pending = await acc.drainPendingWrites()
+            guard !pending.isEmpty else { return }
+            do {
+                try await MainActor.run { try store.upsertBiliSeenVideos(pending) }
+            } catch {
+                await onProgress("仍有 \(pending.count) 条刷过的视频未能写入本地，之后可能被重复推荐：\(error.localizedDescription)")
+            }
+        }
 
         await onProgress("准备开始刷 B 站（目标 \(config.dailyTarget) 条）…")
 
@@ -361,7 +394,7 @@ enum BiliScrollRunner {
                         createdAt: Date(),
                         commentText: ""
                     )
-                    try? await MainActor.run { try store.upsertBiliSeenVideo(skipRecord) }
+                    await persistSeen(skipRecord)
                     return .string("该视频无可用语音字幕，已自动记录为跳过。请直接看下一条候选视频。")
                 }
                 await acc.markSubtitleRead(bvid)
@@ -462,6 +495,7 @@ enum BiliScrollRunner {
                 await onProgress("已挑出 \(snap.picked.count)/\(config.dailyTarget) 条：\(String(record.title.prefix(18)))")
                 return .string("已记录 \(bvid)（\(tier.rawValue)）\(downgradeNote)。当前已挑 \(snap.picked.count)/\(config.dailyTarget) 条。")
             } catch {
+                await onProgress("挑选记录 \(bvid) 写入本地失败：\(error.localizedDescription)")
                 return .string("写入记录失败：\(error.localizedDescription)")
             }
         })
@@ -499,7 +533,7 @@ enum BiliScrollRunner {
                 createdAt: Date(),
                 commentText: ""
             )
-            try? await MainActor.run { try store.upsertBiliSeenVideo(record) }
+            await persistSeen(record)
             await acc.recordSkip(bvid)
             return .string("已记为跳过：\(bvid)。")
         })
@@ -546,7 +580,7 @@ enum BiliScrollRunner {
                     try await client.postComment(bvid: bvid, aid: cached?.aid, text: text, credential: cred)
                     await acc.markCommented(bvid: bvid, text: text)
                     if let updated = await acc.snapshot().picked.first(where: { $0.bvid == bvid }) {
-                        try? await MainActor.run { try store.upsertBiliSeenVideo(updated) }
+                        await persistSeen(updated)
                     }
                     return .string("评论已成功发表。")
                 } catch {
@@ -589,10 +623,15 @@ enum BiliScrollRunner {
             maxRetries: 0
         )
 
-        for try await _ in streamResult.fullStream {
+        do {
+            for try await _ in streamResult.fullStream {
+                try Task.checkCancellation()
+            }
             try Task.checkCancellation()
+        } catch {
+            await flushPendingSeen()
+            throw error
         }
-        try Task.checkCancellation()
 
         let finalText = captured.withLock { $0?.text }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let snap = await acc.snapshot()
@@ -604,8 +643,16 @@ enum BiliScrollRunner {
            !snap.picked.isEmpty {
             await onProgress("正在通过 B 站私信发送今日推荐…")
             let dmText = formatDMSummary(day: today, picked: snap.picked, note: finalText)
-            try? await client.sendDM(to: receiverUID, text: dmText, credential: cred)
+            do {
+                try await client.sendDM(to: receiverUID, text: dmText, credential: cred)
+            } catch where !isCancellation(error) {
+                await onProgress("B 站私信发送失败（推荐已保存在桌宠内）：\(error.localizedDescription)")
+            }
         }
+
+        await flushPendingSeen()
+        // A stop that lands after the stream finished must not be recorded as a successful run.
+        try Task.checkCancellation()
 
         let summaryText = finalText.isEmpty
             ? "本轮共浏览 \(snap.scanned) 条视频，挑出 \(snap.picked.count) 条推荐。"
@@ -623,7 +670,11 @@ enum BiliScrollRunner {
             summary: summaryText,
             errorMessage: ""
         )
-        _ = try? await MainActor.run { try store.recordBiliScrollRun(runRecord) }
+        do {
+            try await MainActor.run { _ = try store.recordBiliScrollRun(runRecord) }
+        } catch {
+            await onProgress("本轮运行记录保存失败：\(error.localizedDescription)")
+        }
 
         return BiliScrollRunOutcome(
             pickedVideos: snap.picked,
@@ -729,6 +780,14 @@ enum BiliScrollRunner {
         return (repliedCount, max(latestTS, maxTS), lastPreview)
     }
 
+    /// True for a user/task cancellation, including `URLSession`'s `URLError(.cancelled)` for an in-flight request.
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError { return urlError.code == .cancelled }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
     private static func formatCandidateList(_ videos: [BiliVideoSummary]) -> String {
         videos.prefix(12).enumerated().map { idx, v in
             let play = BiliMarkdownExporter.formatPlayCount(Int(v.playCount))
@@ -781,14 +840,37 @@ final class BiliScrollManager: ObservableObject {
     private var qrTask: Task<Void, Never>?
     private var dmTask: Task<Void, Never>?
     private var lastDMPollAt: Date = .distantPast
+    /// Bumped by every start/stop; a run task only touches manager state while its captured generation is current.
+    private var runGeneration = 0
+    /// `seenVideos` / `runs` are read lazily (first `reloadFromStore()` or `loadHistoryIfNeeded()`), not at launch.
+    private(set) var hasLoadedHistory = false
+    private var lastReloadFailure: String?
+
+    static let historyLimit = 300
+    private static let logTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+    private static let runTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
 
     init(store: ChatStore, client: BiliScrollClient = BiliScrollClient(), deepseekSession: URLSession = .shared) {
         self.store = store
         self.client = client
         self.deepseekSession = deepseekSession
-        self.config = (try? store.biliScrollConfig()) ?? BiliScrollConfig()
-        self.credential = try? store.biliCredential()
-        reloadFromStore()
+        var failures: [String] = []
+        do { config = try store.biliScrollConfig() } catch {
+            config = BiliScrollConfig()
+            failures.append("配置：\(error.localizedDescription)")
+        }
+        do { credential = try store.biliCredential() } catch {
+            failures.append("登录凭证：\(error.localizedDescription)")
+        }
+        reportReloadFailures(failures)
     }
 
     var isLoggedIn: Bool {
@@ -804,11 +886,47 @@ final class BiliScrollManager: ObservableObject {
         return name
     }
 
+    /// Rereads config, credential and history. A failed read keeps the current value and is logged once.
     func reloadFromStore() {
-        config = (try? store.biliScrollConfig()) ?? config
-        credential = try? store.biliCredential()
-        seenVideos = (try? store.biliSeenVideos(limit: 300)) ?? []
-        runs = (try? store.biliScrollRuns(limit: 20)) ?? []
+        reload(history: true)
+    }
+
+    /// Loads `seenVideos` / `runs` if nothing has read them yet.
+    func loadHistoryIfNeeded() {
+        guard !hasLoadedHistory else { return }
+        reload(history: true)
+    }
+
+    private func reload(history: Bool) {
+        var failures: [String] = []
+        do { config = try store.biliScrollConfig() } catch { failures.append("配置：\(error.localizedDescription)") }
+        do { credential = try store.biliCredential() } catch { failures.append("登录凭证：\(error.localizedDescription)") }
+        if history {
+            var historyLoaded = true
+            do { seenVideos = try store.biliSeenVideos(limit: Self.historyLimit) } catch {
+                historyLoaded = false
+                failures.append("视频记录：\(error.localizedDescription)")
+            }
+            do { runs = try store.biliScrollRuns(limit: 20) } catch {
+                historyLoaded = false
+                failures.append("运行记录：\(error.localizedDescription)")
+            }
+            hasLoadedHistory = hasLoadedHistory || historyLoaded
+        }
+        reportReloadFailures(failures)
+    }
+
+    private func reportReloadFailures(_ failures: [String]) {
+        guard !failures.isEmpty else {
+            lastReloadFailure = nil
+            return
+        }
+        let message = "读取本地刷 B 站数据失败（\(failures.joined(separator: "；"))）"
+        // Views reload on every appearance; repeat the same failure only after a successful read in between.
+        guard message != lastReloadFailure else { return }
+        lastReloadFailure = message
+        feedbackText = message
+        appendLog(message)
     }
 
     func updateConfig(_ modify: (inout BiliScrollConfig) -> Void) {
@@ -824,9 +942,7 @@ final class BiliScrollManager: ObservableObject {
     }
 
     func appendLog(_ line: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let entry = "[\(formatter.string(from: Date()))] \(line)"
+        let entry = "[\(Self.logTimeFormatter.string(from: Date()))] \(line)"
         logLines.append(entry)
         if logLines.count > 60 {
             logLines.removeFirst(logLines.count - 60)
@@ -882,7 +998,7 @@ final class BiliScrollManager: ObservableObject {
                     self.qrStatusText = "扫码超时，请重新生成二维码。"
                     self.isPollingQR = false
                 }
-            } catch is CancellationError {
+            } catch where Task.isCancelled || BiliScrollRunner.isCancellation(error) {
                 self.isPollingQR = false
             } catch {
                 self.qrStatusText = "二维码登录失败：\(error.localizedDescription)"
@@ -922,10 +1038,16 @@ final class BiliScrollManager: ObservableObject {
 
     func logout() {
         cancelQRLogin()
-        try? store.setBiliCredential(nil)
+        // Stop using the session right away even if the stored copy cannot be removed.
         credential = nil
-        feedbackText = "已退出 B 站账号并清除本地 Cookie。"
-        appendLog("已退出 B 站登录")
+        do {
+            try store.setBiliCredential(nil)
+            feedbackText = "已退出 B 站账号并清除本地 Cookie。"
+            appendLog("已退出 B 站登录")
+        } catch {
+            feedbackText = "已退出本次登录，但本地 Cookie 清除失败：\(error.localizedDescription)。重启后可能仍是登录状态，请再试一次退出。"
+            appendLog("退出登录时清除本地 Cookie 失败：\(error.localizedDescription)")
+        }
     }
 
     // MARK: - Run Execution
@@ -946,18 +1068,29 @@ final class BiliScrollManager: ObservableObject {
             return
         }
 
+        feedbackText = ""
         if let scheduled = markAsScheduled {
-            updateConfig { $0.markSlotTriggered(scheduled.slot, day: scheduled.day) }
+            var next = config
+            next.markSlotTriggered(scheduled.slot, day: scheduled.day)
+            do {
+                try store.setBiliScrollConfig(next)
+            } catch {
+                appendLog("定时触发记录保存失败（本次启动期间不会重复触发）：\(error.localizedDescription)")
+            }
+            // Keep the slot marked in memory either way so the 15 s scheduler cannot re-trigger it.
+            config = next
         }
 
+        runGeneration &+= 1
+        let generation = runGeneration
         isRunning = true
-        feedbackText = ""
         progressText = "正在启动刷 B 站任务…"
         appendLog("开始新一轮刷 B 站（目标 \(config.dailyTarget) 条）")
         onRunStarted?()
 
         let currentConfig = config
         let currentCred = credential
+        let startedAt = Date()
 
         runTask = Task { [weak self] in
             guard let self else { return }
@@ -971,33 +1104,36 @@ final class BiliScrollManager: ObservableObject {
                     deepseekSession: deepseekSession,
                     store: store,
                     onProgress: { [weak self] text in
-                        self?.progressText = text
-                        self?.appendLog(text)
+                        guard let self, self.runGeneration == generation else { return }
+                        self.progressText = text
+                        self.appendLog(text)
                     }
                 )
-                self.isRunning = false
-                self.runTask = nil
-                self.reloadFromStore()
+                guard self.runGeneration == generation else { return }
+                self.endRun()
+                self.reload(history: self.hasLoadedHistory)
                 self.progressText = "本轮完成：挑出 \(outcome.pickedVideos.count) 条视频"
                 self.feedbackText = self.progressText
                 self.appendLog("本轮完成（挑出 \(outcome.pickedVideos.count) 条，无字幕跳过 \(outcome.skippedNoSubtitle) 条）")
                 self.onRunFinished?(outcome)
-            } catch is CancellationError {
-                self.isRunning = false
-                self.runTask = nil
-                self.progressText = "已停止本轮刷 B 站。"
-                self.feedbackText = self.progressText
-                self.appendLog("用户手动停止了本轮刷站")
             } catch {
-                self.isRunning = false
-                self.runTask = nil
+                // A stopped run was already wound down by stopRun(); a newer run may own the state now.
+                guard self.runGeneration == generation else { return }
+                if Task.isCancelled || BiliScrollRunner.isCancellation(error) {
+                    self.endRun()
+                    self.progressText = "已停止本轮刷 B 站。"
+                    self.feedbackText = self.progressText
+                    self.appendLog("本轮刷站已取消")
+                    return
+                }
+                self.endRun()
                 let msg = error.localizedDescription
                 self.progressText = "刷站失败：\(msg)"
                 self.feedbackText = self.progressText
                 self.appendLog("刷站失败：\(msg)")
                 let failedRecord = BiliScrollRunRecord(
                     id: 0,
-                    startedAt: Date(),
+                    startedAt: startedAt,
                     finishedAt: Date(),
                     status: "失败",
                     scannedCount: 0,
@@ -1007,19 +1143,32 @@ final class BiliScrollManager: ObservableObject {
                     summary: "",
                     errorMessage: msg
                 )
-                _ = try? self.store.recordBiliScrollRun(failedRecord)
-                self.reloadFromStore()
+                do {
+                    try self.store.recordBiliScrollRun(failedRecord)
+                } catch {
+                    self.appendLog("失败记录保存失败：\(error.localizedDescription)")
+                }
+                self.reload(history: self.hasLoadedHistory)
                 self.onRunFailed?(msg)
             }
         }
     }
 
+    private func endRun() {
+        isRunning = false
+        runTask = nil
+    }
+
+    /// Stops the current run immediately. The cancelled task can no longer touch manager state, so a run
+    /// started right afterwards (manually or by the scheduler) is unaffected, and a stop is never a failure.
     func stopRun() {
         guard isRunning else { return }
+        runGeneration &+= 1
         runTask?.cancel()
-        runTask = nil
-        isRunning = false
-        progressText = "正在停止本轮…"
+        endRun()
+        progressText = "已停止本轮刷 B 站。"
+        feedbackText = progressText
+        appendLog("用户手动停止了本轮刷站")
     }
 
     // MARK: - Scheduler & Bidirectional DM Polling (Called from App 15s Timer)
@@ -1060,7 +1209,7 @@ final class BiliScrollManager: ObservableObject {
                     self.appendLog("已回复主人私信（\(result.replied) 条）：\(preview)")
                     self.onDMReplied?(preview)
                 }
-            } catch is CancellationError {
+            } catch where Task.isCancelled || BiliScrollRunner.isCancellation(error) {
                 return
             } catch {
                 self.appendLog("私信轮询跳过：\(error.localizedDescription)")
@@ -1071,17 +1220,29 @@ final class BiliScrollManager: ObservableObject {
     // MARK: - History & Diagnostics
 
     func deleteVideo(bvid: String) {
-        try? store.deleteBiliSeenVideo(bvid: bvid)
+        do {
+            try store.deleteBiliSeenVideo(bvid: bvid)
+        } catch {
+            feedbackText = "删除视频记录失败：\(error.localizedDescription)"
+            appendLog(feedbackText)
+        }
         reloadFromStore()
     }
 
     func clearHistory() {
-        try? store.clearBiliSeenVideos()
-        reloadFromStore()
-        feedbackText = "已清空刷过的视频记录。"
+        do {
+            try store.clearBiliSeenVideos()
+            reloadFromStore()
+            feedbackText = "已清空刷过的视频记录。"
+        } catch {
+            reloadFromStore()
+            feedbackText = "清空视频记录失败：\(error.localizedDescription)"
+            appendLog(feedbackText)
+        }
     }
 
     func diagnosticReport(hasAPIKey: Bool) -> String {
+        loadHistoryIfNeeded()
         let credInfo: String
         if let cred = credential, cred.isValid {
             credInfo = "已登录 (UID=\(cred.resolvedUID.map(String.init) ?? "unknown"), hasSESSDATA=true, hasJCT=\(!cred.biliJct.isEmpty), hasBuvid3=\(!cred.buvid3.isEmpty))"
@@ -1090,9 +1251,7 @@ final class BiliScrollManager: ObservableObject {
         }
         let lastRunInfo: String
         if let last = runs.first {
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM-dd HH:mm"
-            lastRunInfo = "\(f.string(from: last.startedAt)) 状态=\(last.status) 浏览=\(last.scannedCount) 挑出=\(last.pickedCount) 无字幕跳过=\(last.skippedNoSubtitle)"
+            lastRunInfo = "\(Self.runTimeFormatter.string(from: last.startedAt)) 状态=\(last.status) 浏览=\(last.scannedCount) 挑出=\(last.pickedCount) 无字幕跳过=\(last.skippedNoSubtitle)"
         } else {
             lastRunInfo = "暂无运行记录"
         }
@@ -1104,7 +1263,7 @@ final class BiliScrollManager: ObservableObject {
         - 每日目标/近天数: \(config.dailyTarget) 条 / 近 \(config.recentDays) 天
         - 定时调度: \(config.scheduleEnabled ? "开启 (\(config.formattedScheduleTimes))" : "关闭")
         - 投递方式: \(config.deliveryMode.title)（私信双向=\(config.dmBidirectionalEnabled ? "开" : "关")）
-        - 本地已记录视频数: \(seenVideos.count)
+        - 本地已记录视频数: \((try? store.biliSeenVideoCount()) ?? seenVideos.count)
         - 最近一次运行: \(lastRunInfo)
         - 最近日志:
         \(logLines.suffix(8).joined(separator: "\n"))

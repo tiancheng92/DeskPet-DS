@@ -6,6 +6,27 @@ struct ExtensionError: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
+extension URLRequest {
+    /// A JSON API request. `Authorization: Bearer <bearer>` is sent whenever `bearer` is non-nil (callers decide
+    /// whether an empty token is meaningful), and `Content-Type: application/json` on every method except GET.
+    static func json(url: URL, method: String = "POST", bearer: String? = nil, body: Data? = nil,
+                     timeout: TimeInterval) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        if let bearer { request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization") }
+        if method != "GET" { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        request.httpBody = body
+        return request
+    }
+
+    /// Same as `json(url:method:bearer:body:timeout:)` with `payload` JSON-encoded as the body.
+    static func json<Payload: Encodable>(url: URL, method: String = "POST", bearer: String? = nil, payload: Payload,
+                                         timeout: TimeInterval) throws -> URLRequest {
+        json(url: url, method: method, bearer: bearer, body: try JSONEncoder().encode(payload), timeout: timeout)
+    }
+}
+
 struct MCPServer: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var name: String

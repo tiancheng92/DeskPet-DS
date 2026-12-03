@@ -52,15 +52,12 @@ actor MCPClient {
 
     private func request(_ verb: String) throws -> URLRequest {
         try MCPServer.validateToken(token, for: server.endpoint)
-        var request = URLRequest(url: server.endpoint)
-        request.httpMethod = verb
-        request.timeoutInterval = 25
+        // MCP always declares a JSON body type, including on DELETE, which `URLRequest.json` does for non-GET verbs.
+        var request = URLRequest.json(url: server.endpoint, method: verb, bearer: token?.isEmpty == false ? token : nil, timeout: 25)
         request.httpShouldHandleCookies = false
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version")
         request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id")
-        if let token, !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         return request
     }
 

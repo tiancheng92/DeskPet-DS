@@ -48,8 +48,8 @@ extension DeepSeek {
     }
 
     static func balance(key: String, session: URLSession) async throws -> Balance {
-        var request = URLRequest(url: DeepSeekConfig.balanceURL)
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        let request = URLRequest.json(url: DeepSeekConfig.balanceURL, method: "GET", bearer: key,
+                                      timeout: DeepSeekConfig.balanceTimeout)
         let result = try await query(request, session: session)
         return try JSONDecoder().decode(Balance.self, from: result)
     }
@@ -63,11 +63,8 @@ extension DeepSeek {
             let query: String
             let count: Int
         }
-        var request = URLRequest(url: DeepSeekConfig.searchURL)
-        request.httpMethod = "POST"
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(SearchBody(query: term, count: 3))
+        let request = try URLRequest.json(url: DeepSeekConfig.searchURL, bearer: key,
+                                          payload: SearchBody(query: term, count: 3), timeout: DeepSeekConfig.searchTimeout)
         let result = try await query(request, session: session)
         struct Results: Decodable { let results: [SearchHit] }
         return try JSONDecoder().decode(Results.self, from: result).results.prefix(3).filter {

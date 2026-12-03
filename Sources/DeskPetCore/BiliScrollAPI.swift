@@ -326,6 +326,17 @@ enum BiliURLHelper {
     }
 }
 
+// MARK: - Loose JSON Field Access
+
+enum BiliJSON {
+    /// Reads an integer JSON field that `JSONSerialization` may surface as `Int64` or `Int`; anything else is 0.
+    static func int64(_ value: Any?) -> Int64 {
+        if let number = value as? Int64 { return number }
+        if let number = value as? Int { return Int64(number) }
+        return 0
+    }
+}
+
 // MARK: - Pure Swift Bilibili API Client
 
 actor BiliScrollClient {
@@ -364,6 +375,11 @@ actor BiliScrollClient {
     }
 
     private func fetchJSON(url: URL, credential: BiliCredential? = nil, referer: String = "https://www.bilibili.com/") async throws -> [String: Any] {
+        try await fetchJSONResponse(url: url, credential: credential, referer: referer).object
+    }
+
+    /// Throttled GET returning the decoded top-level JSON object and the HTTP response (for Set-Cookie).
+    private func fetchJSONResponse(url: URL, credential: BiliCredential? = nil, referer: String = "https://www.bilibili.com/") async throws -> (object: [String: Any], http: HTTPURLResponse) {
         try await throttle()
         let req = makeRequest(url: url, credential: credential, referer: referer)
         let (data, response) = try await session.data(for: req)
@@ -372,10 +388,34 @@ actor BiliScrollClient {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             throw ExtensionError("B 站接口请求失败（HTTP \(code)）。")
         }
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return (try Self.decodeObject(data), http)
+    }
+
+    private static func decodeObject(_ data: Data) throws -> [String: Any] {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw ExtensionError("B 站返回了无效的 JSON 响应。")
         }
         return obj
+    }
+
+    static func formEncode(_ fields: [(String, String)]) -> String {
+        fields.map { "\(BiliWBISigner.percentEncode($0.0))=\(BiliWBISigner.percentEncode($0.1))" }.joined(separator: "&")
+    }
+
+    /// Throttled form POST with the logged-in cookie; checks HTTP status and Bilibili's `code == 0` envelope.
+    private func postForm(url: URL, fields: [(String, String)], credential: BiliCredential, referer: String, origin: String, failure: String) async throws {
+        try await throttle()
+        var req = makeRequest(url: url, method: "POST", credential: credential, referer: referer)
+        req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(Self.formEncode(fields).utf8)
+        let (data, response) = try await session.data(for: req)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let obj = try? Self.decodeObject(data) else {
+            throw ExtensionError(failure)
+        }
+        _ = try requireBiliData(obj)
     }
 
     private func requireBiliData(_ obj: [String: Any]) throws -> [String: Any] {
@@ -402,14 +442,10 @@ actor BiliScrollClient {
     func pollQRLogin(key: String) async throws -> BiliQRPollState {
         let encoded = BiliWBISigner.percentEncode(key)
         let url = URL(string: "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=\(encoded)&source=main-fe-header")!
-        let req = makeRequest(url: url)
-        let (data, response) = try await session.data(for: req)
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse else {
-            throw ExtensionError("无法读取二维码登录状态。")
+        let (obj, http) = try await fetchJSONResponse(url: url)
+        guard let inner = obj["data"] as? [String: Any] else {
+            throw ExtensionError("无法读取二维码登录状态：\(obj["message"] as? String ?? "响应缺少 data")")
         }
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        let inner = obj["data"] as? [String: Any] ?? [:]
         let code = inner["code"] as? Int ?? -1
         switch code {
         case 86101: return .waiting
@@ -505,15 +541,15 @@ actor BiliScrollClient {
         let rows = data["result"] as? [[String: Any]] ?? []
         return rows.compactMap { row -> BiliVideoSummary? in
             guard let bvid = row["bvid"] as? String, !bvid.isEmpty else { return nil }
-            let aid = (row["aid"] as? Int64) ?? Int64(row["aid"] as? Int ?? 0)
+            let aid = BiliJSON.int64(row["aid"])
             let rawTitle = row["title"] as? String ?? ""
             let title = BiliURLHelper.stripHTMLTags(rawTitle)
             let upName = row["author"] as? String ?? ""
-            let upMid = (row["mid"] as? Int64) ?? Int64(row["mid"] as? Int ?? 0)
+            let upMid = BiliJSON.int64(row["mid"])
             let cover = BiliURLHelper.normalizeHTTPS(row["pic"] as? String ?? "")
             let dur = row["duration"] as? String ?? ""
-            let play = (row["play"] as? Int64) ?? Int64(row["play"] as? Int ?? 0)
-            let pub = TimeInterval((row["pubdate"] as? Int64) ?? Int64(row["pubdate"] as? Int ?? 0))
+            let play = BiliJSON.int64(row["play"])
+            let pub = TimeInterval(BiliJSON.int64(row["pubdate"]))
             let desc = row["description"] as? String ?? ""
             return BiliVideoSummary(
                 bvid: bvid, aid: aid, cid: 0, title: title, upName: upName, upMid: upMid,
@@ -563,22 +599,22 @@ actor BiliScrollClient {
         return summary
     }
 
-    private static func parseViewDict(_ dict: [String: Any]) -> BiliVideoSummary? {
+    static func parseViewDict(_ dict: [String: Any]) -> BiliVideoSummary? {
         guard let bvid = dict["bvid"] as? String, !bvid.isEmpty else { return nil }
-        let aid = (dict["aid"] as? Int64) ?? Int64(dict["aid"] as? Int ?? 0)
-        var cid = (dict["cid"] as? Int64) ?? Int64(dict["cid"] as? Int ?? 0)
+        let aid = BiliJSON.int64(dict["aid"])
+        var cid = BiliJSON.int64(dict["cid"])
         if cid == 0, let pages = dict["pages"] as? [[String: Any]], let first = pages.first {
-            cid = (first["cid"] as? Int64) ?? Int64(first["cid"] as? Int ?? 0)
+            cid = BiliJSON.int64(first["cid"])
         }
         let title = dict["title"] as? String ?? ""
         let owner = dict["owner"] as? [String: Any]
         let upName = owner?["name"] as? String ?? ""
-        let upMid = (owner?["mid"] as? Int64) ?? Int64(owner?["mid"] as? Int ?? 0)
+        let upMid = BiliJSON.int64(owner?["mid"])
         let cover = BiliURLHelper.normalizeHTTPS(dict["pic"] as? String ?? "")
         let durSec = dict["duration"] as? Int ?? 0
         let stat = dict["stat"] as? [String: Any]
-        let play = (stat?["view"] as? Int64) ?? Int64(stat?["view"] as? Int ?? 0)
-        let pub = TimeInterval((dict["pubdate"] as? Int64) ?? Int64(dict["pubdate"] as? Int ?? 0))
+        let play = BiliJSON.int64(stat?["view"])
+        let pub = TimeInterval(BiliJSON.int64(dict["pubdate"]))
         let desc = dict["desc"] as? String ?? ""
         return BiliVideoSummary(
             bvid: bvid, aid: aid, cid: cid, title: title, upName: upName, upMid: upMid,
@@ -654,12 +690,12 @@ actor BiliScrollClient {
         let data = try requireBiliData(obj)
         let replies = data["replies"] as? [[String: Any]] ?? []
         return replies.prefix(limit).compactMap { r -> BiliComment? in
-            let rpid = (r["rpid"] as? Int64) ?? Int64(r["rpid"] as? Int ?? 0)
+            let rpid = BiliJSON.int64(r["rpid"])
             let member = r["member"] as? [String: Any]
             let author = member?["uname"] as? String ?? ""
             let content = r["content"] as? [String: Any]
             let msg = content?["message"] as? String ?? ""
-            let likes = (r["like"] as? Int64) ?? Int64(r["like"] as? Int ?? 0)
+            let likes = BiliJSON.int64(r["like"])
             return msg.isEmpty ? nil : BiliComment(rpid: rpid, author: author, message: msg, likes: likes)
         }
     }
@@ -672,11 +708,11 @@ actor BiliScrollClient {
         let data = try requireBiliData(obj)
         let list = data["session_list"] as? [[String: Any]] ?? []
         return list.compactMap { s -> BiliDMSession? in
-            let uid = (s["talker_id"] as? Int64) ?? Int64(s["talker_id"] as? Int ?? 0)
+            let uid = BiliJSON.int64(s["talker_id"])
             guard uid > 0 else { return nil }
             let unread = s["unread_count"] as? Int ?? 0
             let lastMsg = s["last_msg"] as? [String: Any]
-            let ts = (lastMsg?["timestamp"] as? Int64) ?? Int64(lastMsg?["timestamp"] as? Int ?? 0)
+            let ts = BiliJSON.int64(lastMsg?["timestamp"])
             var preview = ""
             if let raw = lastMsg?["content"] as? String,
                let d = raw.data(using: .utf8),
@@ -695,8 +731,8 @@ actor BiliScrollClient {
         let list = (data["messages"] as? [[String: Any]] ?? []).reversed()
         return list.map { m in
             let mt = m["msg_type"] as? Int ?? 1
-            let sender = (m["sender_uid"] as? Int64) ?? Int64(m["sender_uid"] as? Int ?? 0)
-            let ts = (m["timestamp"] as? Int64) ?? Int64(m["timestamp"] as? Int ?? 0)
+            let sender = BiliJSON.int64(m["sender_uid"])
+            let ts = BiliJSON.int64(m["timestamp"])
             let key = (m["msg_key"] as? Int64).map(String.init)
                 ?? (m["msg_key"] as? String)
                 ?? (m["msg_seqno"] as? Int64).map(String.init)
@@ -729,11 +765,6 @@ actor BiliScrollClient {
         guard let senderUID = credential.resolvedUID, !credential.biliJct.isEmpty else {
             throw ExtensionError("发送私信需要完整的 B 站登录凭证（含 UID 与 bili_jct）。")
         }
-        try await throttle()
-        let url = URL(string: "https://api.vc.bilibili.com/web_im/v1/web_im/send_msg")!
-        var req = makeRequest(url: url, method: "POST", credential: credential, referer: "https://message.bilibili.com/")
-        req.setValue("https://message.bilibili.com", forHTTPHeaderField: "Origin")
-        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         let contentJSON = String(data: try JSONSerialization.data(withJSONObject: ["content": text]), encoding: .utf8) ?? "{\"content\":\"\"}"
         let devID = UUID().uuidString.uppercased()
         let ts = Int(Date().timeIntervalSince1970)
@@ -753,15 +784,12 @@ actor BiliScrollClient {
             ("csrf_token", credential.biliJct),
             ("csrf", credential.biliJct)
         ]
-        let form = fields.map { "\(BiliWBISigner.percentEncode($0.0))=\(BiliWBISigner.percentEncode($0.1))" }.joined(separator: "&")
-        req.httpBody = Data(form.utf8)
-        let (data, response) = try await session.data(for: req)
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ExtensionError("发送 B 站私信失败。")
-        }
-        _ = try requireBiliData(obj)
+        try await postForm(
+            url: URL(string: "https://api.vc.bilibili.com/web_im/v1/web_im/send_msg")!,
+            fields: fields, credential: credential,
+            referer: "https://message.bilibili.com/", origin: "https://message.bilibili.com",
+            failure: "发送 B 站私信失败。"
+        )
     }
 
     func postComment(bvid: String, aid knownAID: Int64? = nil, text: String, credential: BiliCredential) async throws {
@@ -772,11 +800,6 @@ actor BiliScrollClient {
         if let knownAID, knownAID > 0 { aid = knownAID }
         else { aid = try await videoInfo(bvid: bvid, credential: credential).aid }
         guard aid > 0 else { throw ExtensionError("无法获取视频 aid：\(bvid)") }
-        try await throttle()
-        let url = URL(string: "https://api.bilibili.com/x/v2/reply/add")!
-        var req = makeRequest(url: url, method: "POST", credential: credential, referer: "https://www.bilibili.com/video/\(bvid)/")
-        req.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
-        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         let fields: [(String, String)] = [
             ("oid", String(aid)),
             ("type", "1"),
@@ -784,14 +807,11 @@ actor BiliScrollClient {
             ("plat", "1"),
             ("csrf", credential.biliJct)
         ]
-        let form = fields.map { "\(BiliWBISigner.percentEncode($0.0))=\(BiliWBISigner.percentEncode($0.1))" }.joined(separator: "&")
-        req.httpBody = Data(form.utf8)
-        let (data, response) = try await session.data(for: req)
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ExtensionError("发送 B 站评论失败。")
-        }
-        _ = try requireBiliData(obj)
+        try await postForm(
+            url: URL(string: "https://api.bilibili.com/x/v2/reply/add")!,
+            fields: fields, credential: credential,
+            referer: "https://www.bilibili.com/video/\(bvid)/", origin: "https://www.bilibili.com",
+            failure: "发送 B 站评论失败。"
+        )
     }
 }
