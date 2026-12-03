@@ -66,7 +66,7 @@ private final class GameOverlay: NSPanel {
 
 // MARK: - Interactive Target
 
-enum GameHitTarget: Equatable {
+enum GameHitTarget: Hashable {
     case pause
     case restart
     case exit
@@ -95,7 +95,17 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
     private(set) var gomokuHint: Int?
     private(set) var paused = false
 
-    private(set) var hintText = ""
+    private(set) var hintText = "" {
+        didSet {
+            // Board games are turn-based, so read the whale's replies and hints aloud for VoiceOver.
+            if mode.isBoardGame && hintText != oldValue { canvasView.announce(hintText) }
+        }
+    }
+
+    /// One-line description of the game state for VoiceOver.
+    var accessibilitySummary: String {
+        [mode.title, scoreText, hintText].filter { !$0.isEmpty }.joined(separator: "。")
+    }
     private(set) var clock: TimeInterval = 0
     private(set) var stepElapsed: TimeInterval = 0
     private var lastFrameTime: TimeInterval = 0
@@ -238,7 +248,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
 
         panel.ignoresMouseEvents = false
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         panel.makeFirstResponder(canvasView)
         deskPet.pet.panel.order(.above, relativeTo: panel.windowNumber)
         updateMouse()
@@ -712,9 +722,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         } else if g.turn == -1 {
             hintText = "大肥鱼 · 让我盯紧你的连子…"
         } else {
-            let col = String(UnicodeScalar(65 + g.last % 15)!)
-            let row = 1 + g.last / 15
-            hintText = "大肥鱼 · 本鲸落在 \(col)\(row)，到你啦！"
+            hintText = "大肥鱼 · 本鲸落在 \(MiniGameDescriptions.gomokuCoordinate(g.last, size: g.size))，到你啦！"
         }
     }
 
@@ -750,9 +758,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         let at = gomoku.suggestion(side: 1)
         guard at >= 0 else { return }
         gomokuHint = at
-        let col = String(UnicodeScalar(65 + at % 15)!)
-        let row = 1 + at / 15
-        hintText = "大肥鱼 · 本鲸建议你下在 \(col)\(row)！"
+        hintText = "大肥鱼 · 本鲸建议你下在 \(MiniGameDescriptions.gomokuCoordinate(at, size: gomoku.size))！"
         canvasView.needsDisplay = true
         emitLine(hintText, action: "think")
     }

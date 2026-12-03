@@ -14,6 +14,21 @@ final class MiniGameView: NSView {
     private(set) var headerRect: CGRect = .zero
     private(set) var footerRect: CGRect = .zero
     private(set) var hovered: GameHitTarget?
+    private var accessibilityCache: [GameHitTarget: MiniGameAccessibilityElement] = [:]
+    private lazy var summaryElement = MiniGameSummaryElement(view: self)
+
+    /// VoiceOver children: the state summary, then one element per live hit target.
+    func accessibilityElements() -> [Any] {
+        var live: [GameHitTarget: MiniGameAccessibilityElement] = [:]
+        var result: [Any] = [summaryElement]
+        for (id, _) in targets {
+            let element = accessibilityCache[id] ?? MiniGameAccessibilityElement(target: id, view: self)
+            live[id] = element
+            result.append(element)
+        }
+        accessibilityCache = live
+        return result
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -112,7 +127,9 @@ final class MiniGameView: NSView {
             break
         }
 
+        let layoutChanged = targets.map(\.id) != next.map(\.0)
         targets = next
+        if layoutChanged { NSAccessibility.post(element: self, notification: .layoutChanged) }
     }
 
     // MARK: - Fonts & Theme

@@ -540,3 +540,51 @@ struct GomokuGame: Sendable {
         return best
     }
 }
+
+// MARK: - Spoken descriptions (VoiceOver)
+
+/// Plain-text descriptions of board cells for the mini games' accessibility elements.
+enum MiniGameDescriptions {
+    /// Gomoku coordinate as used in the whale's hints, e.g. index 112 on a 15×15 board → "H8".
+    static func gomokuCoordinate(_ index: Int, size: Int = 15) -> String {
+        let column = Character(UnicodeScalar(UInt8(65 + index % size)))
+        return "\(column)\(1 + index / size)"
+    }
+
+    static func ticCell(_ board: [TicTacToe.Mark?], index: Int, hint: Int?) -> String {
+        var parts = ["第 \(1 + index / 3) 行第 \(1 + index % 3) 列"]
+        switch board[index] {
+        case .x: parts.append("你的筷子 ×")
+        case .o: parts.append("大肥鱼的水圈 ○")
+        case nil: parts.append("空")
+        }
+        if TicTacToe.winningLine(board)?.contains(index) == true { parts.append("连线") }
+        if hint == index { parts.append("大肥鱼建议") }
+        return parts.joined(separator: "，")
+    }
+
+    static func reversiCell(_ game: ReversiGame, index: Int, hint: Int?) -> String {
+        var parts = ["第 \(1 + index / 8) 行第 \(1 + index % 8) 列"]
+        switch game.cells[index] {
+        case 1: parts.append("黑子（你）")
+        case -1: parts.append("白子（大肥鱼）")
+        default: parts.append(game.turn == 1 && game.moves().contains(index) ? "空，可落子" : "空")
+        }
+        if game.last == index { parts.append("最新一手") }
+        if hint == index { parts.append("大肥鱼建议") }
+        return parts.joined(separator: "，")
+    }
+
+    static func gomokuCell(_ game: GomokuGame, index: Int, hint: Int?) -> String {
+        var parts = [gomokuCoordinate(index, size: game.size)]
+        switch game.cells[index] {
+        case 1: parts.append("黑子（你）")
+        case -1: parts.append("白子（大肥鱼）")
+        default: parts.append("空")
+        }
+        if game.winLine.contains(index) { parts.append("五连") }
+        if game.last == index { parts.append("最新一手") }
+        if hint == index { parts.append("大肥鱼建议") }
+        return parts.joined(separator: "，")
+    }
+}
