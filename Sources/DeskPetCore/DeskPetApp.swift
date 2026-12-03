@@ -76,6 +76,9 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     var failedVideo: String?
     var retryVideoAt = Date.distantPast
     private var displayLink: CADisplayLink?
+    private var ticker: Timer?
+    private var periodicTimer: Timer?
+    private var wakeObserverTokens: [NSObjectProtocol] = []
     var feedingHoveringPet = false
     private var lastSmoothWindowTrack: TimeInterval = 0
     private var cachedScreenMaxFPS: Int = Pet.motionFPS
@@ -123,6 +126,7 @@ final class DeskPet: NSObject, NSApplicationDelegate {
             if CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
                 setSystemRest(reason: NSWorkspace.screensDidSleepNotification, active: true, immediate: true)
             }
+            observeRestEnd(workspace: NSWorkspace.shared.notificationCenter, screenLock: DistributedNotificationCenter.default())
             powerMonitor.start()
             DistributedNotificationCenter.default().addObserver(
                 self, selector: #selector(handleCompanionNotification(_:)),
@@ -169,30 +173,63 @@ final class DeskPet: NSObject, NSApplicationDelegate {
         }
         ticker.tolerance = 0.08
         RunLoop.main.add(ticker, forMode: .common)
+        self.ticker = ticker
 
         if let onLaunch {
             onLaunch(self)
         } else if !testing {
             let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.checkAgenda()
-                    self?.checkBirthday()
-                    if let enabled = self?.library?.weatherEnabled {
-                        self?.weatherWatch.refreshIfNeeded(enabled: enabled)
-                    }
-                    if let lib = self?.library {
-                        lib.biliScroll.checkScheduleIfNeeded(apiKey: self?.key, memories: lib.memories)
-                        lib.biliScroll.pollDMIfNeeded(apiKey: self?.key)
-                    }
-                }
+                MainActor.assumeIsolated { self?.periodicCheck() }
             }
             timer.tolerance = 3
             RunLoop.main.add(timer, forMode: .common)
+            periodicTimer = timer
+            periodicCheck(includeBilibili: false)
+        }
+    }
+
+    /// The slow (15 s) housekeeping timer. Agenda, birthday and weather wait while the system rests;
+    /// Bilibili schedule/DM polling keeps its own cadence.
+    func periodicCheck(includeBilibili: Bool = true) {
+        if !pet.systemResting {
             checkAgenda()
             checkBirthday()
             if let enabled = library?.weatherEnabled {
                 weatherWatch.refreshIfNeeded(enabled: enabled)
             }
+        }
+        if includeBilibili, let lib = library {
+            lib.biliScroll.checkScheduleIfNeeded(apiKey: key, memories: lib.memories)
+            lib.biliScroll.pollDMIfNeeded(apiKey: key)
+        }
+    }
+
+    /// Resume the display link as soon as the system-rest observers (BubbleAndAgenda) have woken the pet.
+    private func observeRestEnd(workspace: NotificationCenter, screenLock: DistributedNotificationCenter) {
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeObserverTokens.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.syncDisplayLinkForRest() }
+            })
+        }
+        screenLock.addObserver(self, selector: #selector(screenUnlockedForDisplayLink(_:)), name: Self.screenUnlocked,
+                               object: nil, suspensionBehavior: .deliverImmediately)
+    }
+
+    @objc private func screenUnlockedForDisplayLink(_ notification: Notification) {
+        Task { @MainActor in syncDisplayLinkForRest() }
+    }
+
+    /// While the screen is locked or the displays sleep the pet sleeps in its corner where nobody can see it,
+    /// so the display link and SpriteKit view stop entirely instead of animating at 4 Hz.
+    private func syncDisplayLinkForRest() {
+        guard !testing, let displayLink, let pet else { return }
+        let pause = petHidden || (pet.systemResting && pet.activity == .sleep)
+        guard displayLink.isPaused != pause else { return }
+        displayLink.isPaused = pause
+        if !pause {
+            pet.tick()
+        } else if !petHidden {
+            pet.view.isPaused = true
         }
     }
 
@@ -360,8 +397,10 @@ final class DeskPet: NSObject, NSApplicationDelegate {
         if petHidden { return }
         if pet.systemResting {
             if pet.activity != .sleep { pet.tick() }
+            syncDisplayLinkForRest()
             return
         }
+        syncDisplayLinkForRest()
         let windowList = testing ? nil : updateFullScreen()
         chat.hideIfIdle()
         if pet.peeking { return }
