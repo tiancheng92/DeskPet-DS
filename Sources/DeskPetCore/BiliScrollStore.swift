@@ -281,8 +281,7 @@ extension ChatStore {
     private static let biliCredentialKey = "bili.scroll.credential.v1"
 
     func biliScrollConfig() throws -> BiliScrollConfig {
-        guard let data = try setting(Self.biliConfigKey) else { return BiliScrollConfig() }
-        var config = try JSONDecoder().decode(BiliScrollConfig.self, from: data)
+        guard var config = try value(BiliScrollConfig.self, for: Self.biliConfigKey) else { return BiliScrollConfig() }
         config.clamp()
         return config
     }
@@ -290,18 +289,17 @@ extension ChatStore {
     func setBiliScrollConfig(_ config: BiliScrollConfig) throws {
         var normalized = config
         normalized.clamp()
-        try set(JSONEncoder().encode(normalized), for: Self.biliConfigKey)
+        try setValue(normalized, for: Self.biliConfigKey)
     }
 
     func biliCredential() throws -> BiliCredential? {
-        guard let data = try setting(Self.biliCredentialKey), !data.isEmpty else { return nil }
-        let credential = try JSONDecoder().decode(BiliCredential.self, from: data)
+        guard let credential = try value(BiliCredential.self, for: Self.biliCredentialKey) else { return nil }
         return credential.isValid ? credential : nil
     }
 
     func setBiliCredential(_ credential: BiliCredential?) throws {
         if let credential, credential.isValid {
-            try set(JSONEncoder().encode(credential), for: Self.biliCredentialKey)
+            try setValue(credential, for: Self.biliCredentialKey)
         } else {
             try set(Data(), for: Self.biliCredentialKey)
         }
@@ -314,6 +312,12 @@ extension ChatStore {
     }
 
     func upsertBiliSeenVideo(_ video: BiliSeenVideo) throws {
+        try upsertBiliSeenVideos([video])
+    }
+
+    /// Upserts every video in a single transaction, reusing one prepared statement; all-or-nothing.
+    func upsertBiliSeenVideos(_ videos: [BiliSeenVideo]) throws {
+        guard !videos.isEmpty else { return }
         let sql = """
             INSERT INTO bili_seen_videos(
                 bvid, title, up_name, cover_url, tier, status, reason, one_liner,
@@ -335,20 +339,18 @@ extension ChatStore {
             """
         let stmt = try statement(sql)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, video.bvid, -1, Self.transient)
-        sqlite3_bind_text(stmt, 2, video.title, -1, Self.transient)
-        sqlite3_bind_text(stmt, 3, video.upName, -1, Self.transient)
-        sqlite3_bind_text(stmt, 4, video.coverURL, -1, Self.transient)
-        sqlite3_bind_text(stmt, 5, video.tier.rawValue, -1, Self.transient)
-        sqlite3_bind_text(stmt, 6, video.status.rawValue, -1, Self.transient)
-        sqlite3_bind_text(stmt, 7, video.reason, -1, Self.transient)
-        sqlite3_bind_text(stmt, 8, video.oneLiner, -1, Self.transient)
-        sqlite3_bind_int64(stmt, 9, Int64(video.playCount))
-        sqlite3_bind_text(stmt, 10, video.durationText, -1, Self.transient)
-        sqlite3_bind_text(stmt, 11, video.runDate, -1, Self.transient)
-        sqlite3_bind_double(stmt, 12, video.createdAt.timeIntervalSince1970)
-        sqlite3_bind_text(stmt, 13, video.commentText, -1, Self.transient)
-        guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+        try transaction {
+            for video in videos {
+                sqlite3_reset(stmt)
+                try bind(stmt, [
+                    .text(video.bvid), .text(video.title), .text(video.upName), .text(video.coverURL),
+                    .text(video.tier.rawValue), .text(video.status.rawValue), .text(video.reason), .text(video.oneLiner),
+                    .int(Int64(video.playCount)), .text(video.durationText), .text(video.runDate),
+                    .double(video.createdAt.timeIntervalSince1970), .text(video.commentText)
+                ])
+                guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+            }
+        }
     }
 
     func biliSeenVideo(bvid: String) throws -> BiliSeenVideo? {
@@ -358,7 +360,7 @@ extension ChatStore {
             FROM bili_seen_videos WHERE bvid=?
             """)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, bvid, -1, Self.transient)
+        try bind(stmt, [.text(bvid)])
         switch sqlite3_step(stmt) {
         case SQLITE_DONE: return nil
         case SQLITE_ROW: return Self.readSeenVideoRow(stmt)
@@ -367,15 +369,15 @@ extension ChatStore {
     }
 
     func biliSeenBVIDs(withinDays days: Int? = nil, now: Date = Date()) throws -> Set<String> {
-        let stmt: OpaquePointer
+        var sql = "SELECT bvid FROM bili_seen_videos"
+        var values: [SQLiteValue] = []
         if let days, days > 0 {
-            let cutoff = now.timeIntervalSince1970 - Double(days) * 86_400
-            stmt = try statement("SELECT bvid FROM bili_seen_videos WHERE created_at >= ?")
-            sqlite3_bind_double(stmt, 1, cutoff)
-        } else {
-            stmt = try statement("SELECT bvid FROM bili_seen_videos")
+            sql += " WHERE created_at >= ?"
+            values.append(.double(now.timeIntervalSince1970 - Double(days) * 86_400))
         }
+        let stmt = try statement(sql)
         defer { sqlite3_finalize(stmt) }
+        try bind(stmt, values)
         var seen = Set<String>()
         while true {
             switch sqlite3_step(stmt) {
@@ -443,11 +445,7 @@ extension ChatStore {
             """
         let stmt = try statement(sql)
         defer { sqlite3_finalize(stmt) }
-        for (index, value) in bindings.enumerated() {
-            sqlite3_bind_text(stmt, Int32(index + 1), value, -1, Self.transient)
-        }
-        sqlite3_bind_int64(stmt, Int32(bindings.count + 1), Int64(max(1, limit)))
-        sqlite3_bind_int64(stmt, Int32(bindings.count + 2), Int64(max(0, offset)))
+        try bind(stmt, bindings.map(SQLiteValue.text) + [.int(Int64(max(1, limit))), .int(Int64(max(0, offset)))])
         var rows: [BiliSeenVideo] = []
         while true {
             switch sqlite3_step(stmt) {
@@ -461,7 +459,7 @@ extension ChatStore {
     func biliRecentComments(limit: Int = 20) throws -> [String] {
         let stmt = try statement("SELECT comment_text FROM bili_seen_videos WHERE comment_text != '' ORDER BY created_at DESC LIMIT ?")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(max(1, limit)))
+        try bind(stmt, [.int(Int64(max(1, limit)))])
         var items: [String] = []
         while true {
             switch sqlite3_step(stmt) {
@@ -477,10 +475,14 @@ extension ChatStore {
     }
 
     func deleteBiliSeenVideo(bvid: String) throws {
-        let stmt = try statement("DELETE FROM bili_seen_videos WHERE bvid=?")
+        try run("DELETE FROM bili_seen_videos WHERE bvid=?", [.text(bvid)])
+    }
+
+    func biliSeenVideoCount() throws -> Int {
+        let stmt = try statement("SELECT COUNT(*) FROM bili_seen_videos")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, bvid, -1, Self.transient)
-        guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { throw failure() }
+        return Int(sqlite3_column_int64(stmt, 0))
     }
 
     func clearBiliSeenVideos() throws {
@@ -489,23 +491,17 @@ extension ChatStore {
 
     @discardableResult
     func recordBiliScrollRun(_ run: BiliScrollRunRecord) throws -> Int64 {
-        let stmt = try statement("""
+        try self.run("""
             INSERT INTO bili_scroll_runs(
                 started_at, finished_at, status, scanned_count, picked_count,
                 skipped_no_subtitle, skipped_seen, summary, error_message
             ) VALUES(?,?,?,?,?,?,?,?,?)
-            """)
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_double(stmt, 1, run.startedAt.timeIntervalSince1970)
-        sqlite3_bind_double(stmt, 2, run.finishedAt.timeIntervalSince1970)
-        sqlite3_bind_text(stmt, 3, run.status, -1, Self.transient)
-        sqlite3_bind_int64(stmt, 4, Int64(run.scannedCount))
-        sqlite3_bind_int64(stmt, 5, Int64(run.pickedCount))
-        sqlite3_bind_int64(stmt, 6, Int64(run.skippedNoSubtitle))
-        sqlite3_bind_int64(stmt, 7, Int64(run.skippedSeen))
-        sqlite3_bind_text(stmt, 8, run.summary, -1, Self.transient)
-        sqlite3_bind_text(stmt, 9, run.errorMessage, -1, Self.transient)
-        guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+            """, [
+                .double(run.startedAt.timeIntervalSince1970), .double(run.finishedAt.timeIntervalSince1970),
+                .text(run.status), .int(Int64(run.scannedCount)), .int(Int64(run.pickedCount)),
+                .int(Int64(run.skippedNoSubtitle)), .int(Int64(run.skippedSeen)),
+                .text(run.summary), .text(run.errorMessage)
+            ])
         return sqlite3_last_insert_rowid(db)
     }
 
@@ -518,7 +514,7 @@ extension ChatStore {
             LIMIT ?
             """)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(max(1, limit)))
+        try bind(stmt, [.int(Int64(max(1, limit)))])
         var rows: [BiliScrollRunRecord] = []
         while true {
             switch sqlite3_step(stmt) {
@@ -568,11 +564,18 @@ extension ChatStore {
 // MARK: - Formatting Helpers
 
 enum BiliMarkdownExporter {
-    static func dateString(_ date: Date = Date()) -> String {
+    // Configured once and never mutated afterwards (DateFormatter is Sendable and thread-safe for formatting).
+    // The auto-updating time zone keeps day keys in step with `Calendar.current` if the user changes zones.
+    private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    static func dateString(_ date: Date = Date()) -> String {
+        dayFormatter.string(from: date)
     }
 
     static func formatVideoNoteMarkdown(video: BiliSeenVideo, day: String? = nil) -> String {

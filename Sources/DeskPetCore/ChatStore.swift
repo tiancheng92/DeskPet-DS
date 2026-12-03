@@ -7,6 +7,15 @@ struct SavedMessage: Sendable {
     let delivered: Bool
 }
 
+/// A value bound to a `?` placeholder of a prepared SQLite statement.
+enum SQLiteValue: Sendable, Equatable {
+    case text(String)
+    case int(Int64)
+    case double(Double)
+    case blob(Data)
+    case null
+}
+
 // The transcript is local. Pending/failed user messages remain visible but do not enter model context.
 @MainActor
 final class ChatStore {
@@ -14,6 +23,9 @@ final class ChatStore {
     static let maxMemoryLength = 240
     nonisolated(unsafe) let db: OpaquePointer
     static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    /// Cached statement for the hot `setting(_:)` lookup; finalized in `deinit` before the connection closes.
+    nonisolated(unsafe) private var settingStatement: OpaquePointer?
+    private var savepointDepth = 0
 
     static func openLocal() throws -> ChatStore {
         let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -22,8 +34,18 @@ final class ChatStore {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let path = dir.appendingPathComponent("Chat.sqlite3").path
         let store = try ChatStore(path: path)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        try restrictPermissions(databasePath: path)
         return store
+    }
+
+    /// Restricts the database and its WAL sidecars to the owner. SQLite creates later `-wal`/`-shm` files with the
+    /// database file's own mode, so tightening the main file also covers sidecars recreated after a checkpoint.
+    static func restrictPermissions(databasePath path: String) throws {
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        for sidecar in [path + "-wal", path + "-shm"] where fm.fileExists(atPath: sidecar) {
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sidecar)
+        }
     }
 
     init(path: String) throws {
@@ -35,6 +57,10 @@ final class ChatStore {
         }
         db = connection
         sqlite3_busy_timeout(db, 2500)
+        // WAL lets readers and the single writer proceed without blocking each other; NORMAL stays crash-safe in WAL mode.
+        // Both are performance settings only, so a failure (e.g. a busy lock) keeps the default rollback journal.
+        try? execute("PRAGMA journal_mode=WAL")
+        try? execute("PRAGMA synchronous=NORMAL")
         try execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL, delivered INTEGER NOT NULL)")
         try execute("CREATE TABLE IF NOT EXISTS cache_usage (id INTEGER PRIMARY KEY, hit INTEGER NOT NULL, miss INTEGER NOT NULL)")
         try execute("CREATE TABLE IF NOT EXISTS memories (fact TEXT PRIMARY KEY NOT NULL)")
@@ -70,9 +96,13 @@ final class ChatStore {
                 error_message TEXT NOT NULL DEFAULT ''
             )
             """)
+        try execute("CREATE INDEX IF NOT EXISTS bili_seen_videos_created_at ON bili_seen_videos(created_at)")
     }
 
-    deinit { sqlite3_close(db) }
+    deinit {
+        sqlite3_finalize(settingStatement)
+        sqlite3_close(db)
+    }
 
     func execute(_ sql: String) throws {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw failure() }
@@ -88,10 +118,82 @@ final class ChatStore {
         return stmt
     }
 
-    func setting(_ name: String) throws -> Data? {
-        let stmt = try statement("SELECT value FROM settings WHERE name=?")
+    /// Binds `values` to placeholders 1...n of `stmt`, throwing on the first non-OK return code.
+    func bind(_ stmt: OpaquePointer, _ values: [SQLiteValue]) throws {
+        for (offset, value) in values.enumerated() {
+            let index = Int32(offset + 1)
+            let code: Int32
+            switch value {
+            case .text(let text):
+                code = sqlite3_bind_text(stmt, index, text, Int32(text.utf8.count), Self.transient)
+            case .int(let number):
+                code = sqlite3_bind_int64(stmt, index, number)
+            case .double(let number):
+                code = sqlite3_bind_double(stmt, index, number)
+            case .blob(let data):
+                // A nil pointer would bind SQL NULL, so empty data binds an explicit zero-length blob.
+                code = data.isEmpty
+                    ? sqlite3_bind_zeroblob(stmt, index, 0)
+                    : data.withUnsafeBytes { sqlite3_bind_blob(stmt, index, $0.baseAddress, Int32($0.count), Self.transient) }
+            case .null:
+                code = sqlite3_bind_null(stmt, index)
+            }
+            guard code == SQLITE_OK else { throw failure() }
+        }
+    }
+
+    /// Prepares `sql`, binds `values`, and steps once expecting `SQLITE_DONE`.
+    func run(_ sql: String, _ values: [SQLiteValue] = []) throws {
+        let stmt = try statement(sql)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, name, -1, Self.transient)
+        try bind(stmt, values)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+    }
+
+    /// Runs `body` atomically and returns its result; any thrown error rolls the work back and is rethrown.
+    /// Calls made while a transaction is already open (including nested `transaction` calls) use a savepoint,
+    /// so an inner failure undoes only the inner work.
+    @discardableResult
+    func transaction<T>(_ body: () throws -> T) throws -> T {
+        guard sqlite3_get_autocommit(db) != 0 else {
+            savepointDepth += 1
+            defer { savepointDepth -= 1 }
+            let name = "deskpet_sp_\(savepointDepth)"
+            try execute("SAVEPOINT " + name)
+            do {
+                let result = try body()
+                try execute("RELEASE " + name)
+                return result
+            } catch {
+                try? execute("ROLLBACK TO " + name)
+                try? execute("RELEASE " + name)
+                throw error
+            }
+        }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let result = try body()
+            try execute("COMMIT")
+            return result
+        } catch {
+            if sqlite3_get_autocommit(db) == 0 { try? execute("ROLLBACK") }
+            throw error
+        }
+    }
+
+    func setting(_ name: String) throws -> Data? {
+        let stmt: OpaquePointer
+        if let cached = settingStatement {
+            stmt = cached
+        } else {
+            stmt = try statement("SELECT value FROM settings WHERE name=?")
+            settingStatement = stmt
+        }
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        try bind(stmt, [.text(name)])
         switch sqlite3_step(stmt) {
         case SQLITE_DONE: return nil
         case SQLITE_ROW:
@@ -102,11 +204,20 @@ final class ChatStore {
     }
 
     func set(_ data: Data, for name: String) throws {
-        let stmt = try statement("INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value")
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, name, -1, Self.transient)
-        let code = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 2, $0.baseAddress, Int32($0.count), Self.transient) }
-        guard code == SQLITE_OK, sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+        try run("INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                [.text(name), .blob(data)])
+    }
+
+    /// Decodes the JSON stored under `key`. Returns `nil` when the key is missing or holds an empty value
+    /// (the convention used to clear a setting); throws when the stored bytes do not decode as `T`.
+    func value<T: Decodable>(_ type: T.Type, for key: String) throws -> T? {
+        guard let data = try setting(key), !data.isEmpty else { return nil }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// Stores `value` JSON-encoded under `key`, replacing any previous value.
+    func setValue<T: Encodable>(_ value: T, for key: String) throws {
+        try set(JSONEncoder().encode(value), for: key)
     }
 
     @discardableResult
@@ -115,22 +226,14 @@ final class ChatStore {
     }
 
     @discardableResult
-    private func insert(_ turn: Turn, delivery: Int32) throws -> Int64 {
-        let stmt = try statement("INSERT INTO messages(role,content,delivered) VALUES(?,?,?)")
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_bind_text(stmt, 1, turn.role, Int32(turn.role.utf8.count), Self.transient) == SQLITE_OK,
-              sqlite3_bind_text(stmt, 2, turn.content, Int32(turn.content.utf8.count), Self.transient) == SQLITE_OK,
-              sqlite3_bind_int(stmt, 3, delivery) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+    private func insert(_ turn: Turn, delivery: Int64) throws -> Int64 {
+        try run("INSERT INTO messages(role,content,delivered) VALUES(?,?,?)", [.text(turn.role), .text(turn.content), .int(delivery)])
         return sqlite3_last_insert_rowid(db)
     }
 
     func recordCache(hit: Int64, miss: Int64) throws {
-        let stmt = try statement("INSERT INTO cache_usage(id,hit,miss) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET hit=hit+excluded.hit, miss=miss+excluded.miss")
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, hit)
-        sqlite3_bind_int64(stmt, 2, miss)
-        guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+        try run("INSERT INTO cache_usage(id,hit,miss) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET hit=hit+excluded.hit, miss=miss+excluded.miss",
+                [.int(hit), .int(miss)])
     }
 
     func cacheSummary() throws -> String {
@@ -171,17 +274,11 @@ final class ChatStore {
         guard fact.count <= Self.maxMemoryLength, existing.count < Self.maxMemories else {
             throw ExtensionError("每条记忆最多 \(Self.maxMemoryLength) 字，最多保存 \(Self.maxMemories) 条。")
         }
-        let stmt = try statement("INSERT INTO memories(fact) VALUES(?)")
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_bind_text(stmt, 1, fact, -1, Self.transient) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+        try run("INSERT INTO memories(fact) VALUES(?)", [.text(fact)])
     }
 
     func removeMemory(_ fact: String) throws {
-        let stmt = try statement("DELETE FROM memories WHERE fact=?")
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_bind_text(stmt, 1, fact, -1, Self.transient) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+        try run("DELETE FROM memories WHERE fact=?", [.text(fact)])
     }
 
     func clearMemories() throws {
@@ -199,8 +296,7 @@ final class ChatStore {
         let body = String(trimmed.dropFirst())
         let listCommands = ["记忆", "memories"]
         if listCommands.contains(body) {
-            try execute("BEGIN IMMEDIATE")
-            do {
+            return try transaction {
                 let facts = try memories()
                 let reply = facts.isEmpty
                     ? "我还没有保存任何长期记忆。发送「/记住 内容」或在桌宠设置里添加。"
@@ -208,9 +304,8 @@ final class ChatStore {
                 for turn in [Turn(role: "user", content: input), Turn(role: "assistant", content: reply)] {
                     try insert(turn, delivery: 2)
                 }
-                try execute("COMMIT")
                 return reply
-            } catch { try? execute("ROLLBACK"); throw error }
+            }
         }
         let commands = ["记住", "忘掉", "忘记"]
         guard let command = commands.first(where: { body.hasPrefix($0) }) else { return nil }
@@ -219,8 +314,7 @@ final class ChatStore {
             return nil
         }
         let fact = Self.normalizeFact(remainder)
-        try execute("BEGIN IMMEDIATE")
-        do {
+        return try transaction {
             let facts = try memories()
             let reply: String
             var sql: String?
@@ -245,18 +339,12 @@ final class ChatStore {
                     reply = matches.isEmpty ? "我的长期记忆里没找到这件事。" : "有好几条都符合，再说具体一点，或到桌宠设置里直接管理。"
                 }
             }
-            if let sql {
-                let stmt = try statement(sql)
-                defer { sqlite3_finalize(stmt) }
-                guard sqlite3_bind_text(stmt, 1, value, -1, Self.transient) == SQLITE_OK,
-                      sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
-            }
+            if let sql { try run(sql, [.text(value)]) }
             for turn in [Turn(role: "user", content: input), Turn(role: "assistant", content: reply)] {
                 try insert(turn, delivery: 2)
             }
-            try execute("COMMIT")
             return reply
-        } catch { try? execute("ROLLBACK"); throw error }
+        }
     }
 
     func videoSummary(_ video: String) throws -> String? {
@@ -265,23 +353,19 @@ final class ChatStore {
 
     @discardableResult
     func complete(_ text: String, userID: Int64?, files: [ChatFileRef] = [], video: String? = nil) throws -> Bool {
-        try execute("BEGIN IMMEDIATE")
-        do {
+        try transaction {
             if let video {
-                if userID == nil, try videoSummary(video) != nil { try execute("COMMIT"); return false }
+                if userID == nil, try videoSummary(video) != nil { return false }
                 try set(Data(text.utf8), for: "video.summary." + video)
             }
             if let userID {
                 if !files.isEmpty { try set(JSONEncoder().encode(files), for: "attachments.\(userID)") }
-                let stmt = try statement("UPDATE messages SET delivered=1 WHERE id=? AND role='user'")
-                defer { sqlite3_finalize(stmt) }
-                sqlite3_bind_int64(stmt, 1, userID)
-                guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw failure() }
+                try run("UPDATE messages SET delivered=1 WHERE id=? AND role='user'", [.int(userID)])
+                guard sqlite3_changes(db) == 1 else { throw failure() }
             }
             try append(Turn(role: "assistant", content: text), delivered: true)
-            try execute("COMMIT")
             return true
-        } catch { try? execute("ROLLBACK"); throw error }
+        }
     }
 
     func searchMessages(query: String, limit: Int = 50) throws -> [SavedMessage] {
@@ -293,8 +377,7 @@ final class ChatStore {
         let pattern = "%\(escaped)%"
         let stmt = try statement("SELECT id,role,content,delivered,settings.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id WHERE content LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, pattern, -1, Self.transient)
-        sqlite3_bind_int64(stmt, 2, Int64(limit))
+        try bind(stmt, [.text(pattern), .int(Int64(limit))])
         return try readMessageRows(stmt)
     }
 
@@ -305,14 +388,9 @@ final class ChatStore {
     }
 
     func clearMessages() throws {
-        try execute("BEGIN IMMEDIATE")
-        do {
+        try transaction {
             try execute("DELETE FROM messages")
             try execute("DELETE FROM settings WHERE name LIKE 'attachments.%'")
-            try execute("COMMIT")
-        } catch {
-            try? execute("ROLLBACK")
-            throw error
         }
     }
 
@@ -337,7 +415,7 @@ final class ChatStore {
         let filter = deliveredOnly ? " AND delivered=1" : ""
         let stmt = try statement("SELECT id,role,content,delivered,settings.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id WHERE id<?" + filter + " ORDER BY id DESC LIMIT ?")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, before); sqlite3_bind_int64(stmt, 2, Int64(limit))
+        try bind(stmt, [.int(before), .int(Int64(limit))])
         return try readMessageRows(stmt)
     }
 
