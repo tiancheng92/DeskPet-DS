@@ -38,6 +38,9 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     var store: ChatStore?
     var userMessageID: Int64?
     var oldestMessage: Int64?
+    /// The chat transcript is built lazily on the first `showChat()`; rows older than this id are not loaded yet.
+    var transcriptBound: Int64?
+    var transcriptLoaded = false
     var storeError: String?
     var failedInput: String?
     var requestAttachments: [ChatAttachment] = []
@@ -435,6 +438,7 @@ final class DeskPet: NSObject, NSApplicationDelegate {
         scheduleGreeting()
         pendingPerchBubble = nil
         dismissBubble()
+        loadTranscriptIfNeeded()
         if !chat.isVisible {
             if !pet.peeking { pet.settleInPlace() }
             position(chat)

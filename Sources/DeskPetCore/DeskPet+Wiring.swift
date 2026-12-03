@@ -170,6 +170,8 @@ extension DeskPet {
             try store.clearMessages()
             history = []
             oldestMessage = nil
+            transcriptBound = nil
+            transcriptLoaded = true
             userMessageID = nil
             failedInput = nil
             chat.clearDisplayedMessages()

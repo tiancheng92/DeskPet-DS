@@ -18,7 +18,10 @@ extension DeskPet {
                 chat.status.stringValue = "DeepSeek 已配置"
             }
             history = try database.page(limit: 12, deliveredOnly: true).map(\.turn)
-            loadEarlier()
+            // Defer building Markdown rows into the hidden chat panel until it is first shown. Rows appended
+            // before then (greetings, B 站 results) are newer than this bound, so the lazy page won't duplicate them.
+            transcriptBound = try database.page(limit: 1).first.map { $0.id + 1 }
+            transcriptLoaded = transcriptBound == nil
             let library = try getLibrary()
             pet.resize(percent: library.sizePercent)
             pet.performanceMode = library.performanceMode

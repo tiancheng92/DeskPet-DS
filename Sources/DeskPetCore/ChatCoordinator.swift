@@ -7,10 +7,15 @@ extension DeskPet {
         chat.status.toolTip = error.localizedDescription
     }
 
+    func loadTranscriptIfNeeded() {
+        if !transcriptLoaded { loadEarlier() }
+    }
+
     func loadEarlier() {
         guard let store else { return }
+        transcriptLoaded = true
         do {
-            let rows = try store.page(before: oldestMessage ?? .max, limit: 51)
+            let rows = try store.page(before: oldestMessage ?? transcriptBound ?? .max, limit: 51)
             let page = Array(rows.suffix(50))
             chat.restore(page, older: oldestMessage != nil)
             oldestMessage = page.first?.id ?? oldestMessage
