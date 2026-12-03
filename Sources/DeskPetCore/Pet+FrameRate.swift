@@ -17,6 +17,7 @@ extension Pet {
             reacting: activeReaction != nil,
             perchedPose: perchState.perchedPose,
             peeking: peeking,
+            peekTucked: peekTuckedIdle,
             windowTravel: perchState.windowTravel != nil,
             inMiniGame: gameState != nil,
             hasParticles: (view.scene?.children.count ?? 0) > 1,
@@ -25,6 +26,12 @@ extension Pet {
             idleSeconds: now - lastActiveAt,
             idleClipFPS: idleClip.clipFPS
         )
+    }
+
+    /// Fully tucked behind the full-screen corner with nothing animating (see `CornerVisit.tuckedIdle`).
+    private var peekTuckedIdle: Bool {
+        if case .peeking(let visit) = mode { return visit.tuckedIdle }
+        return false
     }
 
     func preferredMotionFPS(screenMaximum: Int) -> Int {

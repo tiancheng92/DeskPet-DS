@@ -71,6 +71,63 @@ struct PetMotionRulesTests {
         #expect(PetFrameRatePolicy.render(smart) == 30)
     }
 
+    @Test func tuckedCornerPeekDropsToSlowPoll() {
+        var peek = PetFrameRateState(screenMaximum: 120, idleClipFPS: 60)
+        peek.peeking = true
+        #expect(PetFrameRatePolicy.motion(peek) == 60)
+        #expect(PetFrameRatePolicy.render(peek) == 60)
+
+        // Fully tucked, not hovered, not waving: 15 Hz motion / 30 Hz render.
+        var tucked = peek
+        tucked.peekTucked = true
+        #expect(PetFrameRatePolicy.motion(tucked) == PetFrameRatePolicy.peekTuckedMotionFPS)
+        #expect(PetFrameRatePolicy.render(tucked) == PetFrameRatePolicy.peekTuckedRenderFPS)
+        #expect(PetFrameRatePolicy.motion(tucked) == 15 && PetFrameRatePolicy.render(tucked) == 30)
+        var ecoTucked = tucked
+        ecoTucked.performanceMode = .eco30
+        #expect(PetFrameRatePolicy.motion(ecoTucked) == 15 && PetFrameRatePolicy.render(ecoTucked) == 30)
+        var hot = tucked
+        hot.criticalThermal = true
+        hot.screenMaximum = 10
+        #expect(PetFrameRatePolicy.motion(hot) == 10 && PetFrameRatePolicy.render(hot) == 10)
+
+        // The tuck flag alone (not peeking) never throttles.
+        var stray = PetFrameRateState(screenMaximum: 120, idleClipFPS: 60)
+        stray.peekTucked = true
+        stray.reacting = true
+        #expect(PetFrameRatePolicy.motion(stray) == 60 && PetFrameRatePolicy.render(stray) == 60)
+
+        // Anything animating while tucked restores the full rate.
+        for active in [\PetFrameRateState.squashing, \.reacting, \.dragging, \.blinking] {
+            var state = tucked
+            state[keyPath: active] = true
+            #expect(PetFrameRatePolicy.motion(state) >= 60)
+            #expect(PetFrameRatePolicy.render(state) == 60)
+        }
+        var sparkles = tucked
+        sparkles.hasParticles = true
+        #expect(PetFrameRatePolicy.motion(sparkles) == 15)
+        #expect(PetFrameRatePolicy.render(sparkles) == 60)
+
+        // Sleeping in the corner keeps the cheaper sleep rate.
+        var asleep = tucked
+        asleep.activity = .sleep
+        #expect(PetFrameRatePolicy.motion(asleep) == 12 && PetFrameRatePolicy.render(asleep) == 12)
+    }
+
+    @Test func cornerWaveCountsAsActiveSlightlyEarly() {
+        #expect(CornerPeek.isWaving(beat: 0))
+        #expect(CornerPeek.isWaving(beat: CornerPeek.waveDuration - 0.01))
+        #expect(!CornerPeek.isWaving(beat: CornerPeek.waveDuration))
+        #expect(!CornerPeek.isWaving(beat: 2.0))
+        // A 15 Hz poll (66 ms) must already be back at full rate when the next wave starts.
+        #expect(CornerPeek.isWaving(beat: CornerPeek.wavePeriod - 0.08))
+        #expect(!CornerPeek.isWaving(beat: CornerPeek.wavePeriod - 0.08, lead: 0.05))
+        for beat in stride(from: 0.0, to: CornerPeek.wavePeriod, by: 0.01) where CornerPeek.mittenPoseIndex(beat: beat) != nil {
+            #expect(CornerPeek.isWaving(beat: beat))
+        }
+    }
+
     @Test func squashStretchCurveAndLandingReactions() {
         #expect(SquashStretch.scale(elapsed: -0.01, depth: 0.45) == 1)
         #expect(SquashStretch.scale(elapsed: 0, depth: 0.45) == 1)
