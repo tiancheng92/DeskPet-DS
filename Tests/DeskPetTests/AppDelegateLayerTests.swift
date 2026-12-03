@@ -52,3 +52,14 @@ struct AppDelegateLayerTests {
         #expect(queries == 2)
     }
 }
+
+extension AppDelegateLayerTests {
+    @Test func weatherRetryBackoffIsExponentialAndCapped() {
+        #expect(WeatherWatch.retryDelay(afterFailures: 0) == 0)
+        #expect(WeatherWatch.retryDelay(afterFailures: 1) == 30)
+        #expect(WeatherWatch.retryDelay(afterFailures: 2) == 60)
+        #expect(WeatherWatch.retryDelay(afterFailures: 5) == 480)
+        #expect(WeatherWatch.retryDelay(afterFailures: 7) == 1800)
+        #expect(WeatherWatch.retryDelay(afterFailures: 1000) == 1800)
+    }
+}
