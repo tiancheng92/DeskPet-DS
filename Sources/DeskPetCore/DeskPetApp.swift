@@ -598,6 +598,8 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ticker?.invalidate()
+        periodicTimer?.invalidate()
         persistPetPositionNow()
         if let desktopClickMonitor {
             NSEvent.removeMonitor(desktopClickMonitor)
