@@ -1,5 +1,48 @@
 import AppKit
 
+/// Which backend answers a chat turn. Pure (no app state) so the routing is unit tested.
+enum ChatRoute: Equatable, Sendable {
+    /// Codex/GPT remaining quota ("防御龙的能量").
+    case energy
+    /// DeepSeek balance; the menu's account query also appends the local cache summary.
+    case balance(includeCache: Bool)
+    /// Summary of the Bilibili video playing in Chrome.
+    case summary
+    /// Regular DeepSeek conversation with tools.
+    case conversation
+
+    static let accountQuery = "查询 DeepSeek 余额和缓存命中率"
+
+    /// - Parameters:
+    ///   - summaryVideo: set for the automatic summary of the watched video (no user input).
+    ///   - watchingVideo: a subtitled video is being watched, so a bare "总结一下" refers to it.
+    static func classify(input: String?, hasAttachments: Bool, summaryVideo: String? = nil, watchingVideo: Bool = false) -> ChatRoute {
+        if !hasAttachments, let input {
+            if CodexUsage.isQuestion(input) { return .energy }
+            if input == accountQuery || DeepSeek.isBalanceQuestion(input) { return .balance(includeCache: input == accountQuery) }
+        }
+        if summaryVideo != nil { return .summary }
+        if !hasAttachments, let input, isSummaryRequest(input, watchingVideo: watchingVideo) { return .summary }
+        return .conversation
+    }
+
+    /// "总结/概括/摘要" plus "视频/字幕", or one of the bare short forms while a video is being watched.
+    static func isSummaryRequest(_ text: String, watchingVideo: Bool) -> Bool {
+        guard ["总结", "概括", "摘要"].contains(where: text.contains) else { return false }
+        if text.contains("视频") || text.contains("字幕") { return true }
+        return watchingVideo && ["总结一下", "帮我总结一下", "概括一下", "总结下"].contains(text)
+    }
+
+    /// Pet animation for a DeepSeek progress line. Desktop tool lines map through `DesktopTool.statusText`;
+    /// other lines (MCP "正在调用 …", tool-internal progress) keep the keyword heuristics.
+    static func workingPose(forStatus message: String) -> Activity? {
+        if let tool = DesktopTool.running(statusText: message) { return tool.workingPose }
+        if message.contains("搜索") || message.contains("周边") || message.contains("B 站") || message.contains("B站") { return .paceSearch }
+        if message.hasPrefix("正在调用") || message.hasPrefix("正在查询") { return .busyTyping }
+        return nil
+    }
+}
+
 extension DeskPet {
     func reportStoreError(_ error: Error) {
         storeError = error.localizedDescription
@@ -53,26 +96,12 @@ extension DeskPet {
         guard !pet.systemResting else { return }
         if input != nil && unprompted { cancelRequest() }
         guard task == nil else { return }
-        if let input, attachments.isEmpty, let store {
-            do {
-                if let reply = try store.memoryCommand(input) {
-                    chat.append("你", input)
-                    chat.append("大肥鱼", reply)
-                    if chat.draft.trimmingCharacters(in: .whitespacesAndNewlines) == input { chat.draft = "" }
-                    chat.showError(nil)
-                    failedInput = nil
-                    requestAttachments = []
-                    userMessageID = nil
-                    library?.refreshMemories()
-                    if pet.perch == nil { pet.play(.lightRecord) }
-                    chat.status.stringValue = "本机长期记忆"
-                    return
-                }
-            } catch { reportStoreError(error); return }
-        }
-        let energyQuery = attachments.isEmpty && input.map(CodexUsage.isQuestion) == true
+        if let input, attachments.isEmpty, handleMemoryCommand(input) { return }
+        let currentVideo = watch.subtitles && watch.cue?.video.isEmpty == false ? watch.cue?.video : nil
+        let route = ChatRoute.classify(input: input, hasAttachments: !attachments.isEmpty, summaryVideo: summaryVideo,
+                                       watchingVideo: currentVideo != nil)
         let key = self.key ?? ""
-        guard energyQuery || !key.isEmpty else {
+        guard route == .energy || !key.isEmpty else {
             if input != nil { chat.status.stringValue = "点右下角钥匙图标，设置 DeepSeek 密钥" }
             return
         }
@@ -90,10 +119,6 @@ extension DeskPet {
         unprompted = input == nil
         activeInput = input
         let currentAction = pet.activity
-        let currentVideo = watch.subtitles && watch.cue?.video.isEmpty == false ? watch.cue?.video : nil
-        let wantsSummary = summaryVideo != nil || attachments.isEmpty && input.map { text in
-            ["总结", "概括", "摘要"].contains(where: text.contains) && (text.contains("视频") || text.contains("字幕") || currentVideo != nil && ["总结一下", "帮我总结一下", "概括一下", "总结下"].contains(text))
-        } == true
         let server = input == nil ? nil : selectedServer
         let skill = input == nil ? nil : selectedSkill
         if let input, let message {
@@ -111,105 +136,141 @@ extension DeskPet {
         task = Task { @MainActor in
             var client: MCPClient?
             do {
-                if energyQuery {
-                    chat.status.stringValue = "正在查防御龙的能量…"
-                    chat.updateThinkingStatus("正在查防御龙的能量")
-                    pet.working(.archiving)
-                    let text = try await CodexUsage.read()
-                    try Task.checkCancellation()
-                    if generation == id {
-                        receive(Reply(text: text, action: nil, actions: nil), input: input)
-                        chat.status.stringValue = storeError ?? "Codex 用量"
-                    }
-                } else if let input, attachments.isEmpty, input == Self.accountQuery || DeepSeek.isBalanceQuestion(input) {
-                    chat.status.stringValue = "正在查询 DeepSeek 余额…"
-                    chat.updateThinkingStatus("正在查询 DeepSeek 余额")
-                    pet.working(.archiving)
-                    let balance = try await DeepSeek.balance(key: key, session: requestSession)
-                    try Task.checkCancellation()
-                    if generation == id, let store {
-                        let text = input == Self.accountQuery ? balance.text + "\n" + (try store.cacheSummary()) : balance.text
-                        receive(Reply(text: text, action: balance.action, actions: nil), input: input)
-                    }
-                } else if wantsSummary {
-                    let (route, text) = try await watch.summary(for: summaryVideo ?? currentVideo, store: store) { transcript in
-                        try await DeepSeek.summarize(transcript, key: key, session: self.requestSession, store: self.store)
-                    }
-                    try Task.checkCancellation()
-                    if generation == id, watch.subtitles, summaryVideo == nil || (watch.cue?.video == route && !paused && !pet.activity.isSleeping) {
-                        receive(Reply(text: text, action: nil, actions: nil), input: input, event: true, summary: route)
-                    }
-                } else {
+                switch route {
+                case .energy:
+                    try await answerEnergy(input: input, id: id)
+                case .balance(let includeCache):
+                    try await answerBalance(input: input, includeCache: includeCache, key: key, id: id)
+                case .summary:
+                    try await answerSummary(input: input, video: summaryVideo ?? currentVideo, scheduled: summaryVideo != nil, key: key, id: id)
+                case .conversation:
                     if let server {
                         try Task.checkCancellation()
                         client = MCPClient(server, token: server.token, session: requestSession)
                     }
-                    var refs: [ChatFileRef] = []
-                    for (index, attachment) in attachments.enumerated() {
-                        try Task.checkCancellation()
-                        pet.working(.archiving)
-                        chat.status.stringValue = "正在上传 \(index + 1)/\(attachments.count) · " + attachment.name
-                        refs.append(try await attachment.upload(key: key, session: requestSession))
-                    }
-                    try Task.checkCancellation()
-                    let reply = try await DeepSeek.respond(
-                        key: key, history: history, activity: currentAction, input: message, files: refs,
-                        facts: try store?.memories() ?? [], occasion: occasion, bondContext: library?.affection.promptContext,
-                        skill: skill, client: client,
-                        session: requestSession, store: store,
-                        status: { message in
-                            if self.generation == id && input != nil {
-                                self.chat.status.stringValue = message
-                                self.chat.updateThinkingStatus(message)
-                                if message == "正在查询DeepSeek 余额…" || message == "正在查询本机缓存命中率…" {
-                                    self.pet.working(.archiving)
-                                } else if message.contains("搜索") || message.contains("周边") || message.contains("B 站") || message.contains("B站") {
-                                    self.pet.working(.paceSearch)
-                                } else if message.hasPrefix("正在调用") || message.hasPrefix("正在查询") {
-                                    self.pet.working(.busyTyping)
-                                }
-                            }
-                        },
-                        authorize: { server, tool, args in
-                            self.generation == id && self.approveTool(server: server, tool: tool, arguments: args)
-                        },
-                        onPartialText: { partial in
-                            if self.generation == id && input != nil {
-                                self.chat.updateStreamingReply(partial)
-                            }
-                        }
-                    )
-                    if generation == id {
-                        library?.biliScroll.reloadFromStore()
-                        receive(reply, input: message, files: refs, event: occasion != nil)
-                    }
+                    try await answerConversation(input: input, message: message, attachments: attachments, occasion: occasion,
+                                                 activity: currentAction, skill: skill, client: client, key: key, id: id)
                 }
             } catch {
-                if generation == id {
-                    chat.cancelStreamingReply()
-                }
-                if generation == id, let summaryVideo {
-                    failedVideo = summaryVideo
-                    retryVideoAt = Date().addingTimeInterval(60)
-                    chat.status.stringValue = error.localizedDescription
-                }
-                if generation == id, let input {
-                    failedInput = input
-                    if pet.activity == .think {
-                        let failure = error as NSError
-                        let emptyPurse = failure.domain == "DeskPet.DeepSeek" && failure.code == 402
-                        pet.play(emptyPurse ? .brokePurse : .sighSweat)
-                    }
-                    chat.status.stringValue = "发送失败"
-                    chat.showError(error.localizedDescription)
-                    restoreDraft(input)
-                }
+                handleAskFailure(error, input: input, summaryVideo: summaryVideo, id: id)
             }
             if generation == id {
                 if pet.activity == .think { pet.play(.idle) }
                 task = nil; activeInput = nil; unprompted = false; chat.waiting = false
             }
             if let client { await client.finish() }
+        }
+    }
+
+    /// Local long-term memory commands ("记住…" etc.) answer without the network. Returns true when handled.
+    private func handleMemoryCommand(_ input: String) -> Bool {
+        guard let store else { return false }
+        do {
+            guard let reply = try store.memoryCommand(input) else { return false }
+            chat.append("你", input)
+            chat.append("大肥鱼", reply)
+            if chat.draft.trimmingCharacters(in: .whitespacesAndNewlines) == input { chat.draft = "" }
+            chat.showError(nil)
+            failedInput = nil
+            requestAttachments = []
+            userMessageID = nil
+            library?.refreshMemories()
+            if pet.perch == nil { pet.play(.lightRecord) }
+            chat.status.stringValue = "本机长期记忆"
+        } catch { reportStoreError(error) }
+        return true
+    }
+
+    private func answerEnergy(input: String?, id: Int) async throws {
+        chat.status.stringValue = "正在查防御龙的能量…"
+        chat.updateThinkingStatus("正在查防御龙的能量")
+        pet.working(.archiving)
+        let text = try await CodexUsage.read()
+        try Task.checkCancellation()
+        if generation == id {
+            receive(Reply(text: text, action: nil, actions: nil), input: input)
+            chat.status.stringValue = storeError ?? "Codex 用量"
+        }
+    }
+
+    private func answerBalance(input: String?, includeCache: Bool, key: String, id: Int) async throws {
+        chat.status.stringValue = "正在查询 DeepSeek 余额…"
+        chat.updateThinkingStatus("正在查询 DeepSeek 余额")
+        pet.working(.archiving)
+        let balance = try await DeepSeek.balance(key: key, session: requestSession)
+        try Task.checkCancellation()
+        if generation == id, let store {
+            let text = includeCache ? balance.text + "\n" + (try store.cacheSummary()) : balance.text
+            receive(Reply(text: text, action: balance.action, actions: nil), input: input)
+        }
+    }
+
+    /// `scheduled` is true for the automatic summary of the watched video (no user input).
+    private func answerSummary(input: String?, video: String?, scheduled: Bool, key: String, id: Int) async throws {
+        let (route, text) = try await watch.summary(for: video, store: store) { transcript in
+            try await DeepSeek.summarize(transcript, key: key, session: self.requestSession, store: self.store)
+        }
+        try Task.checkCancellation()
+        if generation == id, watch.subtitles, !scheduled || (watch.cue?.video == route && !paused && !pet.activity.isSleeping) {
+            receive(Reply(text: text, action: nil, actions: nil), input: input, event: true, summary: route)
+        }
+    }
+
+    private func answerConversation(input: String?, message: String?, attachments: [ChatAttachment], occasion: String?,
+                                    activity: Activity, skill: LocalSkill?, client: MCPClient?, key: String, id: Int) async throws {
+        var refs: [ChatFileRef] = []
+        for (index, attachment) in attachments.enumerated() {
+            try Task.checkCancellation()
+            pet.working(.archiving)
+            chat.status.stringValue = "正在上传 \(index + 1)/\(attachments.count) · " + attachment.name
+            refs.append(try await attachment.upload(key: key, session: requestSession))
+        }
+        try Task.checkCancellation()
+        let reply = try await DeepSeek.respond(
+            key: key, history: history, activity: activity, input: message, files: refs,
+            facts: try store?.memories() ?? [], occasion: occasion, bondContext: library?.affection.promptContext,
+            skill: skill, client: client,
+            session: requestSession, store: store,
+            status: { message in
+                if self.generation == id && input != nil {
+                    self.chat.status.stringValue = message
+                    self.chat.updateThinkingStatus(message)
+                    if let pose = ChatRoute.workingPose(forStatus: message) { self.pet.working(pose) }
+                }
+            },
+            authorize: { server, tool, args in
+                self.generation == id && self.approveTool(server: server, tool: tool, arguments: args)
+            },
+            onPartialText: { partial in
+                if self.generation == id && input != nil {
+                    self.chat.updateStreamingReply(partial)
+                }
+            }
+        )
+        if generation == id {
+            library?.biliScroll.reloadFromStore()
+            receive(reply, input: message, files: refs, event: occasion != nil)
+        }
+    }
+
+    private func handleAskFailure(_ error: Error, input: String?, summaryVideo: String?, id: Int) {
+        guard generation == id else { return }
+        chat.cancelStreamingReply()
+        if let summaryVideo {
+            failedVideo = summaryVideo
+            retryVideoAt = Date().addingTimeInterval(60)
+            chat.status.stringValue = error.localizedDescription
+        }
+        if let input {
+            failedInput = input
+            if pet.activity == .think {
+                let failure = error as NSError
+                let emptyPurse = failure.domain == "DeskPet.DeepSeek" && failure.code == 402
+                pet.play(emptyPurse ? .brokePurse : .sighSweat)
+            }
+            chat.status.stringValue = "发送失败"
+            chat.showError(error.localizedDescription)
+            restoreDraft(input)
         }
     }
 

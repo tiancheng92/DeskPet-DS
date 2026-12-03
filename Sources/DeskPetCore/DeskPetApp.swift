@@ -454,7 +454,7 @@ final class DeskPet: NSObject, NSApplicationDelegate {
         chat.makeFirstResponder(chat.input)
     }
 
-    static let accountQuery = "查询 DeepSeek 余额和缓存命中率"
+    static let accountQuery = ChatRoute.accountQuery
 
     @objc func showAccount() {
         showChat()

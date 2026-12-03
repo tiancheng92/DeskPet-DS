@@ -45,6 +45,28 @@ enum DesktopTool: String, CaseIterable, Sendable {
         }
     }
 
+    /// Progress line shown while this tool runs. DeepSeek.respond currently builds the same string inline;
+    /// it should call this instead so the two cannot drift apart.
+    var statusText: String {
+        (requiresApproval ? "正在准备" : (self == .biliScroll ? "正在刷" : "正在查询")) + title + "…"
+    }
+
+    /// Working animation while the tool runs; nil leaves the current pose (approval-gated tools wait on a dialog).
+    var workingPose: Activity? {
+        switch self {
+        case .balance, .cache: return .archiving
+        case .nearby, .biliScroll, .biliSchedule: return .paceSearch
+        case .createEvent, .createReminder: return nil
+        case .time, .location, .power, .events, .reminders, .codexUsage, .web: return .busyTyping
+        }
+    }
+
+    static func running(statusText: String) -> DesktopTool? {
+        statusLookup[statusText]
+    }
+
+    private static let statusLookup = Dictionary(uniqueKeysWithValues: allCases.map { ($0.statusText, $0) })
+
     var definition: (description: String, parameters: JSONValue) {
         let description: String
         var properties: [String: JSONValue] = [:]
