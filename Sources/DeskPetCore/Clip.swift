@@ -790,6 +790,7 @@ final class Clip {
     private let textures: NSCache<NSNumber, CachedTextureFrame>?
     private var cachedSamples = Set<Int>()
     private var prewarmTask: Task<Void, Never>?
+    private var prewarmGeneration = 0
     private let cropCache = CropCache()
     private let prefetcher: AsyncFrameDecoder
     private let metalPrefetcher: AsyncMetalDecoder
@@ -1107,9 +1108,14 @@ final class Clip {
         let fps = clipFPS
         let movieURL = url
         let baseFrameInCanvas = frameInCanvas
+        prewarmGeneration &+= 1
+        let generation = prewarmGeneration
         prewarmTask = Task.detached(priority: .utility) { [weak self] in
             defer {
-                Task { @MainActor [weak self] in self?.prewarmTask = nil }
+                // Only clear our own handle: a newer prewarm may have replaced it after `evictCache()`.
+                Task { @MainActor [weak self] in
+                    if let self, self.prewarmGeneration == generation { self.prewarmTask = nil }
+                }
             }
             let asset = AVURLAsset(url: movieURL)
             guard let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -1137,7 +1143,8 @@ final class Clip {
             guard !Task.isCancelled else { return }
             let results = decoded
             await MainActor.run { [weak self] in
-                guard let self, let cache = self.textures, self.prewarmTask?.isCancelled != true else { return }
+                guard let self, let cache = self.textures, self.prewarmGeneration == generation,
+                      self.prewarmTask?.isCancelled != true else { return }
                 for frame in results {
                     let key = NSNumber(value: frame.sample)
                     if cache.object(forKey: key) == nil {
