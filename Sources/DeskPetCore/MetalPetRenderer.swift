@@ -35,12 +35,11 @@ final class MetalPetView: NSView {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
+    private let additivePipelineState: MTLRenderPipelineState
     private let textureCache: CVMetalTextureCache
     private let metalLayer = CAMetalLayer()
     private var drawCount = 0
     private var cachedBackingScale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2.0
-    private var inFlightTextures: [CVMetalTexture?] = [nil, nil, nil]
-    private var inFlightCursor = 0
 
     private static let shaderSource = """
     #include <metal_stdlib>
@@ -159,17 +158,37 @@ final class MetalPetView: NSView {
         desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
 
         guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
-        return MetalPetView(device: device, commandQueue: queue, pipelineState: pipeline, textureCache: cache)
+
+        let addDesc = MTLRenderPipelineDescriptor()
+        addDesc.vertexFunction = vfn
+        addDesc.fragmentFunction = ffn
+        addDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        addDesc.colorAttachments[0].isBlendingEnabled = true
+        addDesc.colorAttachments[0].rgbBlendOperation = .add
+        addDesc.colorAttachments[0].alphaBlendOperation = .add
+        addDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        addDesc.colorAttachments[0].destinationRGBBlendFactor = .one
+        addDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        addDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+        guard let addPipeline = try? device.makeRenderPipelineState(descriptor: addDesc) else { return nil }
+
+        return MetalPetView(device: device, commandQueue: queue, pipelineState: pipeline, additivePipelineState: addPipeline, textureCache: cache)
     }
 
-    private init(device: MTLDevice, commandQueue: MTLCommandQueue, pipelineState: MTLRenderPipelineState, textureCache: CVMetalTextureCache) {
+    private init(
+        device: MTLDevice,
+        commandQueue: MTLCommandQueue,
+        pipelineState: MTLRenderPipelineState,
+        additivePipelineState: MTLRenderPipelineState,
+        textureCache: CVMetalTextureCache
+    ) {
         self.device = device
         self.commandQueue = commandQueue
         self.pipelineState = pipelineState
+        self.additivePipelineState = additivePipelineState
         self.textureCache = textureCache
         super.init(frame: .zero)
 
-        wantsLayer = true
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.isOpaque = false
@@ -179,6 +198,7 @@ final class MetalPetView: NSView {
         metalLayer.presentsWithTransaction = false
         metalLayer.displaySyncEnabled = false
         layer = metalLayer
+        wantsLayer = true
     }
 
     required init?(coder: NSCoder) { nil }
@@ -219,50 +239,18 @@ final class MetalPetView: NSView {
     }
 
     func flushCache() {
-        inFlightTextures = [nil, nil, nil]
         CVMetalTextureCacheFlush(textureCache, 0)
     }
 
-    @discardableResult
-    func draw(pixelBuffer: CVPixelBuffer, transform: Transform) -> Bool {
-        syncDrawableSize()
-        let w = CVPixelBufferGetWidth(pixelBuffer)
-        let h = CVPixelBufferGetHeight(pixelBuffer)
-        guard w > 0, h > 0, transform.panelSize.width > 0, transform.panelSize.height > 0 else { return false }
-
-        drawCount += 1
-        if drawCount >= 60 {
-            drawCount = 0
-            CVMetalTextureCacheFlush(textureCache, 0)
-        }
-        var cvTex: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            pixelBuffer,
-            nil,
-            .bgra8Unorm,
-            w,
-            h,
-            0,
-            &cvTex
-        )
-        guard status == kCVReturnSuccess,
-              let cvTex,
-              let mtlTex = CVMetalTextureGetTexture(cvTex),
-              let drawable = metalLayer.nextDrawable(),
-              let cmdBuf = commandQueue.makeCommandBuffer() else {
-            return false
-        }
-
-        let rpd = MTLRenderPassDescriptor()
-        rpd.colorAttachments[0].texture = drawable.texture
-        rpd.colorAttachments[0].loadAction = .clear
-        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        rpd.colorAttachments[0].storeAction = .store
-
-        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return false }
-
+    private func encodeQuad(
+        _ enc: MTLRenderCommandEncoder,
+        texture: MTLTexture,
+        width: Int,
+        height: Int,
+        transform: Transform,
+        alphaScale: Double,
+        pipeline: MTLRenderPipelineState
+    ) {
         let pw = Double(transform.panelSize.width)
         let ph = Double(transform.panelSize.height)
         let cw = Double(transform.canvasSize.width)
@@ -295,27 +283,128 @@ final class MetalPetView: NSView {
             Vertex(position: ndc(x1, y1), texCoord: SIMD2<Float>(1, 0))
         )
         var uniforms = FragmentUniforms(
-            texelSize: SIMD2<Float>(1.0 / Float(w), 1.0 / Float(h)),
-            alpha: Float(max(0, min(1, transform.alpha))),
+            texelSize: SIMD2<Float>(1.0 / Float(width), 1.0 / Float(height)),
+            alpha: Float(max(0, min(1, Double(transform.alpha) * alphaScale))),
             hydroGlow: Float(max(0, min(1, transform.hydroGlow)))
         )
 
-        enc.setRenderPipelineState(pipelineState)
+        enc.setRenderPipelineState(pipeline)
         withUnsafeBytes(of: &vertices) { raw in
             if let base = raw.baseAddress {
                 enc.setVertexBytes(base, length: raw.count, index: 0)
             }
         }
-        enc.setFragmentTexture(mtlTex, index: 0)
+        enc.setFragmentTexture(texture, index: 0)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<FragmentUniforms>.stride, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    @discardableResult
+    func draw(
+        pixelBuffer: CVPixelBuffer,
+        transform: Transform,
+        blendFrom: (pixelBuffer: CVPixelBuffer, transform: Transform, weight: Float)? = nil
+    ) -> Bool {
+        syncDrawableSize()
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        guard w > 0, h > 0, transform.panelSize.width > 0, transform.panelSize.height > 0 else { return false }
+
+        drawCount += 1
+        if drawCount >= 60 {
+            drawCount = 0
+            CVMetalTextureCacheFlush(textureCache, 0)
+        }
+        var cvTex: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            pixelBuffer,
+            nil,
+            .bgra8Unorm,
+            w,
+            h,
+            0,
+            &cvTex
+        )
+        guard status == kCVReturnSuccess,
+              let cvTex,
+              let mtlTex = CVMetalTextureGetTexture(cvTex),
+              let drawable = metalLayer.nextDrawable(),
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            return false
+        }
+
+        var fromCvTex: CVMetalTexture?
+        var fromMtlTex: MTLTexture?
+        var fromW = 0, fromH = 0
+        var fromWeight = 0.0
+        if let blendFrom, blendFrom.weight > 0.001 {
+            let fw = CVPixelBufferGetWidth(blendFrom.pixelBuffer)
+            let fh = CVPixelBufferGetHeight(blendFrom.pixelBuffer)
+            if fw > 0, fh > 0,
+               CVMetalTextureCacheCreateTextureFromImage(
+                   kCFAllocatorDefault, textureCache, blendFrom.pixelBuffer, nil, .bgra8Unorm, fw, fh, 0, &fromCvTex
+               ) == kCVReturnSuccess,
+               let tex = fromCvTex.flatMap(CVMetalTextureGetTexture) {
+                fromMtlTex = tex
+                fromW = fw
+                fromH = fh
+                fromWeight = min(1.0, max(0.0, Double(blendFrom.weight)))
+            }
+        }
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = drawable.texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        rpd.colorAttachments[0].storeAction = .store
+
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+
+        if let fromMtlTex, let blendFrom {
+            // Exact premultiplied crossfade: w * from + (1 - w) * to via additive blend (zero alpha dip where opaque).
+            encodeQuad(enc, texture: fromMtlTex, width: fromW, height: fromH, transform: blendFrom.transform, alphaScale: fromWeight, pipeline: pipelineState)
+            encodeQuad(enc, texture: mtlTex, width: w, height: h, transform: transform, alphaScale: 1.0 - fromWeight, pipeline: additivePipelineState)
+        } else {
+            encodeQuad(enc, texture: mtlTex, width: w, height: h, transform: transform, alphaScale: 1.0, pipeline: pipelineState)
+        }
         enc.endEncoding()
 
-        // Retain the latest 3 CVMetalTextures in a fixed ring (zero per-frame heap/closure allocations).
-        inFlightTextures[inFlightCursor] = cvTex
-        inFlightCursor = (inFlightCursor + 1) % inFlightTextures.count
+        // The CVMetalTexture (and the IOSurface-backed pixel buffer behind it) must outlive the GPU's use of it.
+        // Hold all sampled textures and pixel buffers until this command buffer has completed.
+        let inFlight = InFlightFrame(
+            texture: cvTex,
+            pixelBuffer: pixelBuffer,
+            extraTexture: fromCvTex,
+            extraPixelBuffer: fromMtlTex != nil ? blendFrom?.pixelBuffer : nil
+        )
+        cmdBuf.addCompletedHandler { _ in inFlight.release() }
         cmdBuf.present(drawable)
         cmdBuf.commit()
         return true
+    }
+}
+
+/// Keeps a frame's GPU resources alive until the command buffer that samples them completes.
+/// Only touched from `addCompletedHandler` (one call) after creation, so the lock-free handoff is safe.
+private final class InFlightFrame: @unchecked Sendable {
+    private var texture: CVMetalTexture?
+    private var pixelBuffer: CVPixelBuffer?
+    private var extraTexture: CVMetalTexture?
+    private var extraPixelBuffer: CVPixelBuffer?
+
+    init(texture: CVMetalTexture, pixelBuffer: CVPixelBuffer, extraTexture: CVMetalTexture?, extraPixelBuffer: CVPixelBuffer?) {
+        self.texture = texture
+        self.pixelBuffer = pixelBuffer
+        self.extraTexture = extraTexture
+        self.extraPixelBuffer = extraPixelBuffer
+    }
+
+    func release() {
+        texture = nil
+        pixelBuffer = nil
+        extraTexture = nil
+        extraPixelBuffer = nil
     }
 }

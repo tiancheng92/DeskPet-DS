@@ -109,7 +109,18 @@ final class Pet {
     let view = CharacterView(frame: .zero)
     let metalView: MetalPetView?
     var lastMetalDraw: (clip: ObjectIdentifier, sample: Int, transform: MetalPetView.Transform)?
-    var skClearFrames = 0
+    /// The frame currently on the Metal layer, whatever clip it came from. While a newly requested frame is still
+    /// being decoded it is redrawn under the *current* transform, so a mid-blink stretch / glow / fade (or an old
+    /// squash, flip or position) never lingers on screen as a grey ghost.
+    var lastShownMetalFrame: (clip: ObjectIdentifier, sample: Int, frame: MetalFrame)?
+    /// Short Metal GPU crossfade between the outgoing clip's last shown frame and the incoming clip so
+    /// transitions back to `idle` (including interrupted/looping clips like `walk`, `wake`, `think`, `lift`) never pop.
+    var clipCrossfade: (fromFrame: MetalFrame, fromTransform: MetalPetView.Transform, toClip: ObjectIdentifier, started: TimeInterval, duration: TimeInterval)?
+    /// SpriteKit keeps rendering until this uptime so it presents a clean frame (sprite hidden / last overlay gone)
+    /// before pausing; a paused `SKView` otherwise freezes whatever it drew last on top of the Metal layer.
+    var skClearUntil: TimeInterval = -.infinity
+    /// Whether SpriteKit overlays were on screen at the previous `display` call.
+    var hadSceneOverlay = false
     /// Longest a newly started clip (or reaction) holds its clock while its first frame is decoded off-main.
     static let firstFrameHoldLimit: TimeInterval = 0.75
     /// Clip whose first Metal frame is still being decoded; its playback clock starts once that frame is on screen.
@@ -208,6 +219,7 @@ final class Pet {
         activeReaction?.clip.stopStreaming()
         metalView?.flushCache()
         lastMetalDraw = nil
+        clipCrossfade = nil
         view.isPaused = true
     }
 
@@ -260,6 +272,12 @@ final class Pet {
         didSet {
             if let old = oldValue, old.clip !== activeReaction?.clip && old.clip !== currentClip {
                 old.clip.stopStreaming()
+            }
+            if oldValue != nil && activeReaction == nil && activity == .idle && !perchState.perchedPose
+                && walk == nil && blinkTravel == nil && perchState.windowTravel == nil {
+                // Restart idle cleanly from sample 0 so reactions always settle back into idle's starting pose.
+                started = ProcessInfo.processInfo.systemUptime
+                heldAt = nil
             }
         }
     }

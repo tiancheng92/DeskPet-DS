@@ -108,6 +108,10 @@ extension Pet {
                 return
             }
             activeReaction = nil
+            if activity == .idle && !perchState.perchedPose && walk == nil && blinkTravel == nil && perchState.windowTravel == nil {
+                started = now
+                self.heldAt = nil
+            }
         }
         if perchState.windowTravel != nil, throwState.caughtEdge != nil, now < throwState.hangUntil {
             if heldAt == nil { heldAt = now }

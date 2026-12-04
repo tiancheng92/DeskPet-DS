@@ -195,6 +195,7 @@ extension DeskPet {
         precondition(chat.input.font == NSFont.systemFont(ofSize:NSFont.systemFontSize) && menu.font == NSMenu().font)
         precondition(NSFont.speechBubbleText.fontName == "SSRuanTangTi" && NSFont.speechBubbleText.pointSize == 16)
         try! checkMovieCatalog()
+        testMetalFrameNeverKeepsStaleTransform()
         try! testSystemRest()
         try! testAttendance()
         for facingRight in [false, true] {
@@ -1165,6 +1166,60 @@ extension DeskPet {
         let facts = try store!.memories()
         precondition(facts.isEmpty)
         print("通过：文档与截图混发、移除、附件单独发送、部分上传失败重试、重开记录与过期引用。")
+    }
+
+    /// Regression: a blink stretched / faded / glowing frame must not stay on the Metal layer when the next clip's
+    /// first frame is still decoding (it used to linger as a grey, oversized ghost of the pet).
+    private func testMetalFrameNeverKeepsStaleTransform() {
+        guard let metalPet = try? Pet(useMetalZeroCopy: true), let metalView = metalPet.metalView else {
+            print("跳过：本机无 Metal，未检查 Metal 残影。")
+            return
+        }
+        metalPet.longDistanceBlinkEnabled = false
+        metalPet.panel.alphaValue = 0.01
+        metalPet.panel.setFrameOrigin(CGPoint(x: pet.panel.frame.minX, y: pet.panel.frame.minY))
+        metalPet.panel.orderFrontRegardless()
+        defer { metalPet.stopAllStreaming(); metalPet.panel.orderOut(nil) }
+        func pump(until done: () -> Bool, timeout: TimeInterval = 3) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !done() && Date() < deadline {
+                metalPet.tick()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        pump(until: { metalPet.lastShownMetalFrame != nil && !metalView.isHidden })
+        precondition(metalPet.lastShownMetalFrame != nil, "Metal 首帧未上屏")
+        // Draw a mid-blink frame: vertically stretched, faded and hydro-glowing.
+        metalPet.sprite.xScale = 0.3
+        metalPet.sprite.yScale = 1.42
+        metalPet.sprite.alpha = 0.3
+        metalPet.hydroGlow = 0.9
+        metalPet.display(metalPet.idleClip, sample: max(0, metalPet.displayedSample))
+        precondition(metalPet.lastMetalDraw.map { abs($0.transform.alpha - 0.3) < 0.001 && $0.transform.hydroGlow > 0.8 } == true)
+        // Interrupt it and switch to a clip whose first frame is not decoded yet.
+        metalPet.sprite.xScale = 1
+        metalPet.sprite.yScale = 1
+        metalPet.sprite.alpha = 1
+        metalPet.hydroGlow = 0
+        metalPet.react(.wave)
+        metalPet.tick()
+        let missed = metalPet.lastShownMetalFrame?.clip != metalPet.activeReaction.map { ObjectIdentifier($0.clip) }
+        guard let shown = metalPet.lastMetalDraw?.transform else { preconditionFailure("Metal 层没有画面") }
+        precondition(shown.alpha == 1 && shown.hydroGlow == 0 && abs(shown.yScale - 1) < 0.001 && abs(abs(shown.xScale) - 1) < 0.001,
+                     "新动作首帧解码期间仍残留闪现变换：\(shown)")
+        pump(until: { metalPet.lastShownMetalFrame?.clip == metalPet.activeReaction.map { ObjectIdentifier($0.clip) } })
+        precondition(metalPet.lastShownMetalFrame?.clip == metalPet.activeReaction.map { ObjectIdentifier($0.clip) }, "新动作首帧未上屏")
+        // Finishing a reaction must return idle cleanly to frame 0 (and engage the Metal crossfade).
+        if var active = metalPet.activeReaction {
+            active.started = ProcessInfo.processInfo.systemUptime - Double(active.clip.sampleCount) / Double(active.clip.clipFPS) - 0.1
+            metalPet.activeReaction = active
+            metalPet.tick()
+            precondition(metalPet.activeReaction == nil, "回应动作超时后未结束")
+            pump(until: { metalPet.lastShownMetalFrame?.clip == ObjectIdentifier(metalPet.idleClip) })
+            precondition(metalPet.displayedClip === metalPet.idleClip && metalPet.displayedSample <= 15,
+                         "回应结束后未回到待机起始帧：sample=\(metalPet.displayedSample)")
+        }
+        print("通过：Metal 路径新动作首帧解码期间，旧画面按当前变换重画，闪现拉伸/透明/发光不残留\(missed ? "（已覆盖首帧未就绪）" : "")，回应结束平滑回归待机首帧。")
     }
 
     private func checkMovieCatalog() throws {

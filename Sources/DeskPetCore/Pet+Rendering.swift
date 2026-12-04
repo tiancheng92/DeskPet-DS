@@ -96,15 +96,27 @@ extension Pet {
         sprite.yScale = squash
     }
 
-    private func drawMetal(_ frame: MetalFrame, transform: MetalPetView.Transform, in metalView: MetalPetView) -> Bool {
+    private func drawMetal(
+        _ frame: MetalFrame,
+        transform: MetalPetView.Transform,
+        blendFrom: (pixelBuffer: CVPixelBuffer, transform: MetalPetView.Transform, weight: Float)? = nil,
+        in metalView: MetalPetView
+    ) -> Bool {
         var placed = transform
         placed.canvasRect = frame.canvasRect
-        return metalView.draw(pixelBuffer: frame.buffer, transform: placed)
+        return metalView.draw(pixelBuffer: frame.buffer, transform: placed, blendFrom: blendFrom)
     }
 
     /// Whether SpriteKit overlays (hearts, sparkles, blink rings) are on screen besides `sprite`.
     /// Bridging `scene.children` is memoized for the current display-link frame, so the renderer and the
     /// frame-rate policy share one lookup per frame.
+    /// Keeps `SKView` unpaused for at least three of its own frames (and ≥ 0.1 s), measured in time rather than in
+    /// `display` calls, because the display link may tick faster than SpriteKit renders (e.g. 60 Hz motion, 24–30 Hz render).
+    func keepSpriteKitRendering(now: TimeInterval) {
+        let fps = max(1, view.preferredFramesPerSecond)
+        skClearUntil = max(skClearUntil, now + max(0.1, 3.0 / Double(fps)))
+    }
+
     func sceneHasOverlay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         if let cached = overlayCheck, now >= cached.at, now - cached.at < 0.004 { return cached.value }
         let value = (view.scene?.children.count ?? 0) > 1
@@ -118,6 +130,7 @@ extension Pet {
     }
 
     func display(_ clip: Clip, sample index: Int, tilt: CGFloat = 0) {
+        let now = ProcessInfo.processInfo.systemUptime
         if sprite.zRotation != tilt { sprite.zRotation = tilt }
         let useMetal = metalView != nil && sprite.warpGeometry == nil
         if useMetal, let metalView {
@@ -136,11 +149,45 @@ extension Pet {
                 hydroGlow: hydroGlow
             )
             let clipID = ObjectIdentifier(clip)
-            let needsDraw = lastMetalDraw?.clip != clipID || lastMetalDraw?.sample != index || lastMetalDraw?.transform != transform
+            var activeFade = clipCrossfade
+            if let fade = activeFade,
+               fade.toClip != clipID || fade.fromTransform.panelSize != transform.panelSize || blinkTravel != nil || now - fade.started >= fade.duration {
+                clipCrossfade = nil
+                activeFade = nil
+            }
+            let needsDraw = activeFade != nil || lastMetalDraw?.clip != clipID || lastMetalDraw?.sample != index || lastMetalDraw?.transform != transform
             if needsDraw {
                 if let frame = clip.metalFrame(sample: index) {
-                    if drawMetal(frame, transform: transform, in: metalView) {
+                    if activeFade == nil,
+                       !reduceMotionEnabled,
+                       blinkTravel == nil,
+                       case .desktop = mode,
+                       let prev = lastShownMetalFrame,
+                       let prevTransform = lastMetalDraw?.transform,
+                       prev.clip != clipID,
+                       prevTransform.panelSize == transform.panelSize,
+                       prevTransform.alpha >= 0.99,
+                       prevTransform.hydroGlow <= 0.01 {
+                        var fromTransform = prevTransform
+                        fromTransform.canvasRect = prev.frame.canvasRect
+                        let fade = (fromFrame: prev.frame, fromTransform: fromTransform, toClip: clipID, started: now, duration: 0.16)
+                        clipCrossfade = fade
+                        activeFade = fade
+                    }
+                    var blendFrom: (pixelBuffer: CVPixelBuffer, transform: MetalPetView.Transform, weight: Float)?
+                    if let fade = activeFade {
+                        let u = max(0, min(1, (now - fade.started) / fade.duration))
+                        let eased = u * u * (3 - 2 * u)
+                        let weight = Float(min(0.95, max(0, 1 - eased)))
+                        if weight > 0.001 {
+                            blendFrom = (fade.fromFrame.buffer, fade.fromTransform, weight)
+                        } else {
+                            clipCrossfade = nil
+                        }
+                    }
+                    if drawMetal(frame, transform: transform, blendFrom: blendFrom, in: metalView) {
                         lastMetalDraw = (clipID, index, transform)
+                        lastShownMetalFrame = (clipID, index, frame)
                         displayedClip = clip
                         displayedSample = index
                         if firstFrameHold?.clip == clipID { firstFrameHold = nil }
@@ -148,34 +195,39 @@ extension Pet {
                         if !sprite.isHidden {
                             sprite.isHidden = true
                             sprite.texture = nil
-                            skClearFrames = 2
+                            keepSpriteKitRendering(now: now)
                         }
                     }
                 } else {
-                    // The background decoder has not caught up: keep the last frame on screen instead of decoding
-                    // on the main thread, but still follow transform changes (squash, flips, blink fades).
+                    // The background decoder has not caught up: keep the frame that is on screen instead of decoding
+                    // on the main thread, but always re-place it under the current transform — even when it belongs to
+                    // the previous clip — so blink stretch/glow/fade, squash or an old position can't linger.
                     if firstFrameHold?.clip == clipID { firstFrameMissed = true }
-                    if let last = lastMetalDraw, last.clip == clipID, last.transform != transform, let frame = clip.lastMetalFrame,
-                       drawMetal(frame, transform: transform, in: metalView) {
-                        lastMetalDraw = (clipID, last.sample, transform)
+                    // Only while Metal is the visible presenter: if the SpriteKit sprite is still showing (just back from
+                    // the mitten wave) it stays until a fresh Metal frame replaces it, so the two layers never double up.
+                    if sprite.isHidden, !metalView.isHidden, let shown = lastShownMetalFrame,
+                       lastMetalDraw?.transform != transform,
+                       drawMetal(shown.frame, transform: transform, in: metalView) {
+                        lastMetalDraw = (shown.clip, shown.sample, transform)
                     }
                 }
             }
-            if sceneHasOverlay() {
+            let overlay = sceneHasOverlay(now: now)
+            if hadSceneOverlay && !overlay { keepSpriteKitRendering(now: now) }
+            hadSceneOverlay = overlay
+            if overlay || now < skClearUntil {
+                // Overlays need SpriteKit; right after hiding `sprite` or removing the last overlay it must also keep
+                // rendering long enough to present a clean transparent frame before it is paused.
                 if view.isPaused { view.isPaused = false }
-            } else if skClearFrames > 0 {
-                // Keep SKView unpaused for 2 frames after hiding `sprite` so it renders a clean transparent
-                // framebuffer instead of freezing a stale SpriteKit silhouette over `MetalPetView`.
-                if view.isPaused { view.isPaused = false }
-                skClearFrames -= 1
             } else if !view.isPaused {
                 view.isPaused = true
             }
         } else {
-            skClearFrames = 0
+            skClearUntil = -.infinity
             if let metalView, !metalView.isHidden {
                 metalView.isHidden = true
                 lastMetalDraw = nil
+                clipCrossfade = nil
             }
             if sprite.isHidden { sprite.isHidden = false }
             if view.isPaused { view.isPaused = false }
