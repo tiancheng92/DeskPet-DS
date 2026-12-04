@@ -339,17 +339,18 @@ struct CoreAndMotionTests {
                 kCGWindowBounds as String: CGRect(x: 8, y: 38, width: 360, height: 180).dictionaryRepresentation
             ]
         ]
+        let snapshot = WindowInfo.list(from: rows)
 
         // Empty right-bottom desktop spot
-        #expect(DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 2600, y: 400), screenFrame: screen, visibleFrame: visible, rows: rows, desktopTop: desktopTop))
+        #expect(DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 2600, y: 400), screenFrame: screen, visibleFrame: visible, rows: snapshot, desktopTop: desktopTop))
         // Inside Chrome window -> false
-        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 800, y: 400), screenFrame: screen, visibleFrame: visible, rows: rows, desktopTop: desktopTop))
+        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 800, y: 400), screenFrame: screen, visibleFrame: visible, rows: snapshot, desktopTop: desktopTop))
         // Inside Finder folder window -> false
-        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 2000, y: 1400), screenFrame: screen, visibleFrame: visible, rows: rows, desktopTop: desktopTop))
+        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 2000, y: 1400), screenFrame: screen, visibleFrame: visible, rows: snapshot, desktopTop: desktopTop))
         // Inside Desktop widget -> false
-        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 100, y: 1750), screenFrame: screen, visibleFrame: visible, rows: rows, desktopTop: desktopTop))
+        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 100, y: 1750), screenFrame: screen, visibleFrame: visible, rows: snapshot, desktopTop: desktopTop))
         // Inside Menu Bar (outside visibleFrame) -> false
-        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 2600, y: 1875), screenFrame: screen, visibleFrame: visible, rows: rows, desktopTop: desktopTop))
+        #expect(!DesktopSummonTracker.isEmptyDesktop(at: CGPoint(x: 2600, y: 1875), screenFrame: screen, visibleFrame: visible, rows: snapshot, desktopTop: desktopTop))
     }
 
     @Test func autonomyLevelControlsTravelFrequencyAndIdleWindow() {

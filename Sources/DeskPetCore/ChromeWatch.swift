@@ -314,23 +314,22 @@ final class ChromeWatch {
     }
 
     nonisolated static func frame(in rows: [[String: Any]], pids: Set<pid_t>, desktopTop: CGFloat) -> (id: CGWindowID, rect: CGRect, layer: Int)? {
+        frame(in: WindowInfo.list(from: rows), pids: pids, desktopTop: desktopTop)
+    }
+
+    nonisolated static func frame(in rows: [WindowInfo], pids: Set<pid_t>, desktopTop: CGFloat) -> (id: CGWindowID, rect: CGRect, layer: Int)? {
         for row in rows {
-            guard let pid = row[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
-                  let title = row[kCGWindowName as String] as? String,
+            guard pids.contains(row.pid), let title = row.name,
                   ["picture in picture", "picture-in-picture", "画中画", "畫中畫", "子母畫面"].contains(title.lowercased()),
-                  let layer = row[kCGWindowLayer as String] as? Int, layer > 0,
-                  let id = row[kCGWindowNumber as String] as? CGWindowID,
-                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), !rect.isEmpty else { continue }
-            return (id, CGRect(x: rect.minX, y: desktopTop - rect.maxY, width: rect.width, height: rect.height), layer)
+                  row.layer > 0, row.id != kCGNullWindowID, !row.bounds.isEmpty else { continue }
+            return (row.id, row.appKitFrame(desktopTop: desktopTop), row.layer)
         }
         return nil
     }
 
-    func pollFrame(rows cachedRows: [[String: Any]]? = nil) -> (id: CGWindowID, rect: CGRect, layer: Int)? {
+    func pollFrame(rows: [WindowInfo]) -> (id: CGWindowID, rect: CGRect, layer: Int)? {
         let pids = ChromeProcesses.shared.pids
-        guard !pids.isEmpty, let top = NSScreen.screens.first?.frame.maxY,
-              let rows = cachedRows ?? WindowPerch.copyOnScreenWindows() else { return nil }
+        guard !pids.isEmpty, let top = NSScreen.screens.first?.frame.maxY else { return nil }
         return Self.frame(in: rows, pids: pids, desktopTop: top)
     }
 
@@ -451,6 +450,7 @@ extension DeskPet {
         subtitlesItem.title = "读取 B 站字幕并自动总结"
         watch.reset(watch.enabled ? watch.windowID : nil)
         watch.nextPoll = .distantPast
+        watchQuery.invalidate()
         if stoppingSubtitles && unprompted { cancelRequest() }
         if !watch.enabled { pet.follow(nil, on: .zero) }
         syncChatReminders()
@@ -471,7 +471,7 @@ extension DeskPet {
         return best
     }
 
-    private func activeCompanionCandidate(rows: [[String: Any]]?) -> WindowCandidate? {
+    private func activeCompanionCandidate(rows: [WindowInfo]) -> WindowCandidate? {
         guard let companion = library?.companion, companion.enabled else {
             windowPerch.activeCompanionPID = nil
             return nil
@@ -507,18 +507,39 @@ extension DeskPet {
         return nil
     }
 
-    func updateWatch(rows sharedRows: [[String: Any]]? = nil) {
+    /// Whether a watch cycle has anything to track (PiP, frontmost follow, companion, throw surface or a current perch).
+    private var watchWanted: Bool {
+        watch.enabled || library?.companion.enabled == true || windowPerch.followFrontmostWindow
+            || (windowPerch.anyWindowThrowEnabled && pet.needsThrowSurface) || pet.perch != nil || pet.isCornerDocked
+    }
+
+    /// Starts a watch cycle when due. The on-screen window list is snapshotted on `windowList`'s background queue
+    /// (once per cycle, shared by PiP, frontmost follow, companion and throw) and applied when it arrives, unless a
+    /// newer cycle started or the state was invalidated meanwhile (`watchQuery`). `sharedRows`, a snapshot the
+    /// full-screen check has just taken, is applied immediately instead.
+    func updateWatch(rows sharedRows: [WindowInfo]? = nil) {
         guard !pet.peeking, Date() >= watch.nextPoll else { return }
         let companionEnabled = library?.companion.enabled == true
         let followingFrontmost = windowPerch.followFrontmostWindow
-        let wantsAnyThrow = windowPerch.anyWindowThrowEnabled && pet.needsThrowSurface
         watch.nextPoll = Date().addingTimeInterval(watch.enabled || companionEnabled || followingFrontmost || pet.needsThrowSurface || pet.perch != nil || pet.isCornerDocked ? 0.35 : 1.0)
-        guard watch.enabled || companionEnabled || followingFrontmost || wantsAnyThrow || pet.perch != nil || pet.isCornerDocked else {
+        guard watchWanted else {
             if pet.panel.level != .floating { pet.follow(nil, on: .zero) }
             return
         }
-        // Fetch WindowServer window list at most once per watch cycle across PiP, frontmost follow, companion, and throw.
-        let rows = sharedRows ?? WindowPerch.copyOnScreenWindows()
+        let token = watchQuery.next()
+        if let sharedRows {
+            applyWatch(rows: sharedRows)
+            return
+        }
+        windowList.fetch(.onScreen) { [weak self] rows in
+            guard let self, watchQuery.isCurrent(token), !pet.peeking, watchWanted else { return }
+            applyWatch(rows: rows ?? [])
+        }
+    }
+
+    private func applyWatch(rows: [WindowInfo]) {
+        let followingFrontmost = windowPerch.followFrontmostWindow
+        let wantsAnyThrow = windowPerch.anyWindowThrowEnabled && pet.needsThrowSurface
         let match = watch.enabled ? watch.pollFrame(rows: rows) : nil
         if match?.id != watch.windowID {
             if unprompted && watch.cue?.video.isEmpty == false { cancelRequest() }

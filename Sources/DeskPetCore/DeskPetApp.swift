@@ -34,6 +34,13 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     let weatherWatch = WeatherWatch()
     let focusTimer = FocusTimer()
     let windowPerch = WindowPerch()
+    /// Window-list snapshots run off the main thread (synchronously in the self-test so it can check positions at once).
+    let windowList: WindowListService
+    /// Generation tokens: a window-list reply is applied only if no newer query of its kind was issued since.
+    var watchQuery = QueryGeneration()
+    private var fullScreenQuery = QueryGeneration()
+    private var windowTrackQuery = QueryGeneration()
+    private var windowTrackInFlight = false
     var history: [Turn] = []
     var store: ChatStore?
     var userMessageID: Int64?
@@ -100,6 +107,7 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     init(testing: Bool = CommandLine.arguments.contains("--self-test"), onLaunch: (@MainActor (DeskPet) -> Void)? = nil) {
         self.testing = testing
         self.onLaunch = onLaunch
+        windowList = WindowListService(synchronous: testing)
         super.init()
     }
 
@@ -339,20 +347,37 @@ final class DeskPet: NSObject, NSApplicationDelegate {
             } else {
                 interval = 1.0 / 6.0
             }
-            if interval == 0 || (now - lastSmoothWindowTrack >= interval) {
+            // At most one single-window probe in flight, so display-rate dragging never queues stale probes.
+            if !windowTrackInFlight, interval == 0 || (now - lastSmoothWindowTrack >= interval) {
                 lastSmoothWindowTrack = now
-                let isPiP = watch.enabled && watch.windowID == wid
-                if let candidate = windowPerch.pollSingleWindow(id: wid, anyLayer: isPiP),
-                   candidate.frame != pet.trackedWindowFrame,
-                   let screen = bestScreen(for: candidate.frame) {
-                    let useCorner = !isPiP && (windowPerch.followFrontmostWindow || windowPerch.activeCompanionPID != nil)
-                    pet.follow(candidate.frame, on: screen.visibleFrame, windowLevel: candidate.layer, automatic: true, windowID: candidate.id, cornerFallback: useCorner)
-                }
+                trackPerchWindow(wid)
             }
         }
         if !pet.systemResting || pet.activity == .sleep { pet.tick() }
         if wasPeeking && !pet.peeking { refreshAgendaBubbles() }
         updateMotionRate(link)
+    }
+
+    /// Probes the perched window off the main thread and follows it when the reply is still current.
+    private func trackPerchWindow(_ wid: CGWindowID) {
+        let isPiP = watch.enabled && watch.windowID == wid
+        let token = windowTrackQuery.next()
+        windowTrackInFlight = true
+        windowList.fetch(.window(wid)) { [weak self] rows in
+            guard let self else { return }
+            windowTrackInFlight = false
+            // Re-check what the probe was for: the pet may have left, switched windows or started peeking meanwhile.
+            guard windowTrackQuery.isCurrent(token), !petHidden, miniGames == nil, !pet.systemResting, !pet.peeking,
+                  pet.perchWindowID == wid, pet.perch != nil || pet.isCornerDocked,
+                  isPiP == (watch.enabled && watch.windowID == wid),
+                  let top = NSScreen.screens.first?.frame.maxY,
+                  let candidate = WindowPerch.singleWindow(id: wid, anyLayer: isPiP, in: rows ?? [],
+                                                           excludingPID: ProcessInfo.processInfo.processIdentifier, desktopTop: top),
+                  candidate.frame != pet.trackedWindowFrame,
+                  let screen = bestScreen(for: candidate.frame) else { return }
+            let useCorner = !isPiP && (windowPerch.followFrontmostWindow || windowPerch.activeCompanionPID != nil)
+            pet.follow(candidate.frame, on: screen.visibleFrame, windowLevel: candidate.layer, automatic: true, windowID: candidate.id, cornerFallback: useCorner)
+        }
     }
 
     /// Full-screen detection is event driven: app activation, Space switches and display changes call this, which
@@ -361,34 +386,68 @@ final class DeskPet: NSObject, NSApplicationDelegate {
         let now = ProcessInfo.processInfo.systemUptime
         nextFullScreenCheck = 0
         fullScreenFastUntil = now + Self.fullScreenSettleWindow
+        fullScreenQuery.invalidate()
     }
 
     private static let fullScreenSettleWindow: TimeInterval = 2
     private static let fullScreenSafetyPoll: TimeInterval = 4
     private static let fullScreenProbeInterval: TimeInterval = 1
 
-    /// Returns the raw on-screen window list when it had to be fetched, so `updateWatch` can reuse it.
-    private func updateFullScreen() -> NSArray? {
+    /// Schedules the full-screen check when due. Window lists are snapshotted off the main thread and applied on
+    /// arrival. Returns `true` when this tick's watch cycle rides on the full-screen snapshot (`handsOffWatch`).
+    private func updateFullScreen(handsOffWatch: Bool) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         if now < nextFullScreenCheck {
             // While peeking at a tracked full-screen window, probe just that window to notice it moving or closing.
-            guard let tracked = fullScreenWindow, now >= nextFullScreenProbe else { return nil }
+            guard let tracked = fullScreenWindow, now >= nextFullScreenProbe else { return false }
             nextFullScreenProbe = now + Self.fullScreenProbeInterval
-            if onScreenWindowBounds(id: tracked.windowID) == tracked.bounds { return nil }
+            let token = fullScreenQuery.next()
+            windowList.fetch(.window(tracked.windowID)) { [weak self] rows in
+                guard let self, fullScreenQuery.isCurrent(token), fullScreenWindow == tracked,
+                      onScreenWindowBounds(in: rows) != tracked.bounds else { return }
+                _ = checkFullScreen(at: ProcessInfo.processInfo.systemUptime, handsOffWatch: false)
+            }
+            return false
         }
+        return checkFullScreen(at: now, handsOffWatch: handsOffWatch)
+    }
+
+    private func checkFullScreen(at now: TimeInterval, handsOffWatch: Bool) -> Bool {
         nextFullScreenCheck = now + (now < fullScreenFastUntil ? 0.5 : Self.fullScreenSafetyPoll)
         nextFullScreenProbe = now + Self.fullScreenProbeInterval
-        let wasPeeking = pet.peeking
-        var match: FullScreenWindow?
-        var fetched: NSArray?
-        if miniGames == nil, let front = NSWorkspace.shared.frontmostApplication {
-            let owner = front.processIdentifier == ProcessInfo.processInfo.processIdentifier ? fullScreenOwner :
-                (front.activationPolicy == .regular ? front.processIdentifier : nil)
-            if let owner, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as NSArray? {
-                fetched = list
-                let screens = cachedScreenFrames.isEmpty ? NSScreen.screens.map(\.frame) : cachedScreenFrames
-                match = matchFullScreenWindow(in: list, pid: owner, screens: screens)
+        let token = fullScreenQuery.next()
+        guard miniGames == nil, let front = NSWorkspace.shared.frontmostApplication else {
+            applyFullScreen(nil, owner: nil, updatesOwner: false)
+            return false
+        }
+        let owner = front.processIdentifier == ProcessInfo.processInfo.processIdentifier ? fullScreenOwner :
+            (front.activationPolicy == .regular ? front.processIdentifier : nil)
+        guard let owner else {
+            applyFullScreen(nil, owner: nil, updatesOwner: true)
+            return false
+        }
+        let watchToken = watchQuery.current
+        windowList.fetch(.onScreen) { [weak self] rows in
+            guard let self else { return }
+            if fullScreenQuery.isCurrent(token) {
+                if miniGames != nil {
+                    applyFullScreen(nil, owner: nil, updatesOwner: false)
+                } else {
+                    let screens = cachedScreenFrames.isEmpty ? NSScreen.screens.map(\.frame) : cachedScreenFrames
+                    applyFullScreen(rows.flatMap { matchFullScreenWindow(in: $0, pid: owner, screens: screens) }, owner: owner, updatesOwner: true)
+                }
             }
+            // Reuse the snapshot for the watch cycle unless a newer watch query went out in the meantime.
+            if handsOffWatch, watchQuery.isCurrent(watchToken), !pet.peeking, miniGames == nil {
+                updateWatch(rows: rows)
+            }
+        }
+        return handsOffWatch
+    }
+
+    private func applyFullScreen(_ match: FullScreenWindow?, owner: pid_t?, updatesOwner: Bool) {
+        let wasPeeking = pet.peeking
+        if updatesOwner {
             fullScreenOwner = match == nil ? nil : owner
             fullScreenWindow = match
         }
@@ -397,7 +456,6 @@ final class DeskPet: NSObject, NSApplicationDelegate {
             if pet.peeking { dismissBubble(); feedingTray.dismissTray() }
             refreshAgendaBubbles()
         }
-        return fetched
     }
 
     func tick() {
@@ -409,14 +467,13 @@ final class DeskPet: NSObject, NSApplicationDelegate {
             return
         }
         syncDisplayLinkForRest()
-        let windowList = testing ? nil : updateFullScreen()
+        // When the full-screen check snapshots the window list and the watch cycle is due, the watch reuses it.
+        let watchHandedOff = !testing && updateFullScreen(handsOffWatch: miniGames == nil && !pet.peeking && Date() >= watch.nextPoll)
         chat.hideIfIdle()
         if pet.peeking { return }
         if agendaBubbles.isVisible { positionAgenda() }
-        if miniGames == nil {
-            // Bridge the shared list only when the watch cycle is actually due to read it.
-            let sharedRows = windowList != nil && Date() >= watch.nextPoll ? windowList as? [[String: Any]] : nil
-            updateWatch(rows: sharedRows)
+        if miniGames == nil && !watchHandedOff {
+            updateWatch()
         }
         if let pending = pendingPerchBubble {
             if pet.perch == nil || chat.isVisible || pet.activity.isSleeping {
@@ -582,10 +639,11 @@ final class DeskPet: NSObject, NSApplicationDelegate {
             desktopSummon.reset()
             return
         }
-        // Count clicks first; only the completed gesture pays for a WindowServer window-list query.
+        // Count clicks first; only the completed gesture pays for a WindowServer window-list query. That one-off,
+        // user-initiated snapshot stays synchronous so the click streak and cooldown resolve in this event.
         let target = desktopSummon.recordDesktopClick(at: point, now: ProcessInfo.processInfo.systemUptime) {
             guard let desktopTop = NSScreen.screens.first?.frame.maxY,
-                  let rows = WindowPerch.copyOnScreenWindows() else { return false }
+                  let rows = WindowListService.copy(.onScreen) else { return false }
             return DesktopSummonTracker.isEmptyDesktop(
                 at: point,
                 screenFrame: screen.frame,
