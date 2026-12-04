@@ -1,5 +1,4 @@
 import AppKit
-import SpriteKit
 
 // Mouse gestures on the character: grab/drag/throw physics, catching mid-air and click reactions.
 extension Pet {
@@ -13,15 +12,7 @@ extension Pet {
             if scoredGrab {
                 caught?()
                 let score = ThrowCatch.points(speed: speed, interactionWidth: interactionWidth)
-                let label = SKLabelNode(text: "+\(score)")
-                label.fontName = NSFont.deskPetUI.fontName
-                label.fontSize = NSFont.deskPetUI.pointSize
-                label.fontColor = .systemYellow
-                label.position = CGPoint(x: panel.frame.width / 2, y: panel.frame.height * 0.76)
-                label.zPosition = 1
-                view.isPaused = false
-                view.scene?.addChild(label)
-                label.run(.sequence([.wait(forDuration: 0.4), .fadeOut(withDuration: 0.4), .removeFromParent()]))
+                spawnCatchScore(score)
             }
             throwState.dragHome = perchState.homeBeforeWatching ?? panel.frame.origin
             motion.grab(at: panel.frame.origin, now: now)
