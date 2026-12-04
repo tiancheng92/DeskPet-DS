@@ -37,6 +37,9 @@ struct Options {
     let tailFlipX: Bool
     let srcRect: CanvasRectSpec?
     let tailRect: CanvasRectSpec?
+    /// Encode the full frame instead of the union crop. Hardware HEVC decode cost barely depends on the frame size,
+    /// while a smaller frame at the same quality grows files ~60%; the shipped clips therefore stay full-frame.
+    let noCrop: Bool
 }
 
 func parseRectSpec(_ s: String) -> CanvasRectSpec? {
@@ -48,7 +51,7 @@ func parseRectSpec(_ s: String) -> CanvasRectSpec? {
 func parseArgs() -> Options {
     let args = CommandLine.arguments
     guard args.count >= 3 else {
-        fputs("Usage: interpolate-mov <input.mov> <output.mov> [--fps 60|48] [--quality 0.88] [--alpha-quality 0.90] [--kf 180] [--hw] [--preview out.png] [--tail-target idle.mov] [--tail-frames 12|auto] [--tail-flip-x] [--src-rect w,h,top] [--tail-rect w,h,top]\n", stderr)
+        fputs("Usage: interpolate-mov <input.mov> <output.mov> [--fps 60|48] [--quality 0.88] [--alpha-quality 0.90] [--kf 180] [--hw] [--preview out.png] [--tail-target idle.mov] [--tail-frames 12|auto] [--tail-flip-x] [--src-rect w,h,top] [--tail-rect w,h,top] [--no-crop]\n", stderr)
         exit(2)
     }
     var fps = 60
@@ -62,6 +65,7 @@ func parseArgs() -> Options {
     var tailFlipX = false
     var srcRect: CanvasRectSpec?
     var tailRect: CanvasRectSpec?
+    var noCrop = false
     var i = 3
     while i < args.count {
         switch args[i] {
@@ -96,6 +100,9 @@ func parseArgs() -> Options {
         case "--src-rect" where i + 1 < args.count:
             srcRect = parseRectSpec(args[i + 1])
             i += 2
+        case "--no-crop":
+            noCrop = true
+            i += 1
         case "--tail-rect" where i + 1 < args.count:
             tailRect = parseRectSpec(args[i + 1])
             i += 2
@@ -116,7 +123,8 @@ func parseArgs() -> Options {
         tailFrames: tailFrames,
         tailFlipX: tailFlipX,
         srcRect: srcRect,
-        tailRect: tailRect
+        tailRect: tailRect,
+        noCrop: noCrop
     )
 }
 
@@ -1273,7 +1281,8 @@ func main() throws {
     }
 
     // Pass 2: encode only the union bounding box of everything emitted (clip and tail), padded by 2 px and even-sized.
-    let crop = paddedEvenCrop(minX: unionMinX, minY: unionMinY, maxX: unionMaxX, maxY: unionMaxY, pad: 2, fullW: w, fullH: h)
+    let crop = opts.noCrop ? (x: 0, y: 0, w: w, h: h)
+        : paddedEvenCrop(minX: unionMinX, minY: unionMinY, maxX: unionMaxX, maxY: unionMaxY, pad: 2, fullW: w, fullH: h)
     let movieWriter = try HEVCAlphaMovieWriter(
         outputURL: tmpURL,
         width: crop.w,

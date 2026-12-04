@@ -48,7 +48,8 @@ let mirroredTail: Set<String> = ["turn"]
 func arguments(for entry: Entry) -> [String] {
     let src = sourceDir.appendingPathComponent(entry.name + ".mov").path
     let out = outputDir.appendingPathComponent(entry.name + ".mov").path
-    var list = [src, out, "--fps", "60"]
+    // Full-frame output: union-cropping did not reduce decode cost measurably (hardware decode) but grew files ~60%.
+    var list = [src, out, "--fps", "60", "--no-crop"]
     if !noTail.contains(entry.id) {
         list += ["--tail-target", sourceDir.appendingPathComponent(idle.name + ".mov").path,
                  "--tail-frames", "auto",

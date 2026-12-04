@@ -7,8 +7,9 @@ import QuartzCore
 /// memory alive for as long as the pet animated, and `nextDrawable()` could block the main thread.
 ///
 /// Frames must be premultiplied 32BGRA with clean edges; the movies are defringed offline (`Scripts/interpolate-mov.swift`),
-/// so no per-pixel shader is needed. Colour tags are stripped so values are composited exactly as decoded — the same
-/// untagged treatment the previous Metal layer got.
+/// so no per-pixel shader is needed. Each surface is tagged with the colour space of the screen the pet is on, so the
+/// window server's colour matching is an identity and values reach the display exactly as decoded — what the previous
+/// Metal layer (no colour space = no matching) did. Untagged surfaces would be treated as sRGB and converted.
 @MainActor
 final class PetFrameView: NSView {
     struct Transform: Equatable {
@@ -62,6 +63,10 @@ final class PetFrameView: NSView {
     private var onScreen: [CVPixelBuffer] = []
     private static let retainedBuffers = 3
 
+    /// Property list of the current screen's colour space (see `surface(of:)`); nil until the view is on a screen.
+    private var screenColorSpace: CFPropertyList?
+    private var screenObservers: [NSObjectProtocol] = []
+
     static func make() -> PetFrameView? { PetFrameView(frame: .zero) }
 
     override init(frame frameRect: NSRect) {
@@ -80,6 +85,26 @@ final class PetFrameView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override var isFlipped: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for observer in screenObservers { NotificationCenter.default.removeObserver(observer) }
+        screenObservers.removeAll()
+        refreshScreenColorSpace()
+        guard let window else { return }
+        let refresh: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshScreenColorSpace() }
+        }
+        screenObservers = [
+            NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification, object: window, queue: .main, using: refresh),
+            NotificationCenter.default.addObserver(forName: NSScreen.colorSpaceDidChangeNotification, object: nil, queue: .main, using: refresh),
+            NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main, using: refresh)
+        ]
+    }
+
+    private func refreshScreenColorSpace() {
+        screenColorSpace = (window?.screen ?? NSScreen.main)?.colorSpace?.cgColorSpace?.copyPropertyList()
+    }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     /// Releases everything but the frame on screen.
@@ -98,14 +123,14 @@ final class PetFrameView: NSView {
         blendFrom: (pixelBuffer: CVPixelBuffer, transform: Transform, weight: Float)? = nil
     ) -> Bool {
         guard transform.panelSize.width > 0, transform.panelSize.height > 0,
-              let surface = Self.surface(of: pixelBuffer) else { return false }
+              let surface = taggedSurface(of: pixelBuffer) else { return false }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         place(current, contents: surface, transform: transform, opacity: transform.alpha, glow: transform.hydroGlow)
         // Crossfade: the outgoing frame fades out *underneath* the incoming one, which is fully opaque from the first
         // frame, so overlapping opaque areas never dip in alpha and only the parts the new pose no longer covers fade.
-        if let blendFrom, blendFrom.weight > 0.001, let fromSurface = Self.surface(of: blendFrom.pixelBuffer) {
+        if let blendFrom, blendFrom.weight > 0.001, let fromSurface = taggedSurface(of: blendFrom.pixelBuffer) {
             place(outgoing, contents: fromSurface, transform: blendFrom.transform,
                   opacity: blendFrom.transform.alpha * CGFloat(blendFrom.weight), glow: 0)
             retain(blendFrom.pixelBuffer)
@@ -153,14 +178,17 @@ final class PetFrameView: NSView {
         }
     }
 
-    /// The buffer's IOSurface with colour tags removed (decoded frames are tagged "Composite NTSC"; Core Animation would
-    /// colour-match them, shifting values by ~9/255 compared with what the app has always shown).
-    private static func surface(of buffer: CVPixelBuffer) -> IOSurface? {
+    /// The buffer's IOSurface tagged with the screen's colour space. Decoded frames arrive tagged "Composite NTSC" (and
+    /// the decoder re-tags pooled surfaces on every frame); cropped cache copies are untagged. Either way Core Animation
+    /// would colour-match them — NTSC→display shifts values by ~9/255, untagged is treated as sRGB→display — whereas the
+    /// app has always shown the decoded values unmatched.
+    private func taggedSurface(of buffer: CVPixelBuffer) -> IOSurface? {
         guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return nil }
         if CVBufferCopyAttachment(buffer, kCVImageBufferCGColorSpaceKey, nil) != nil {
             CVBufferRemoveAllAttachments(buffer)
             IOSurfaceRemoveAllValues(surface)
         }
+        if let screenColorSpace { IOSurfaceSetValue(surface, kIOSurfaceColorSpace, screenColorSpace) }
         return surface
     }
 }
