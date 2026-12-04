@@ -222,11 +222,19 @@ final class ChatBiliVideoCardView: NSView {
             width: drawW,
             height: drawH
         )
-        return NSImage(size: targetSize, flipped: false) { _ in
-            NSGraphicsContext.current?.imageInterpolation = .high
-            source.draw(in: drawRect, from: NSRect(origin: .zero, size: srcSize), operation: .copy, fraction: 1.0)
-            return true
-        }
+        // Render once into a 2x bitmap: a drawing-handler NSImage re-crops and resamples the cover on every redraw.
+        let scaleFactor: CGFloat = 2
+        let pixelW = max(1, Int((targetSize.width * scaleFactor).rounded())), pixelH = max(1, Int((targetSize.height * scaleFactor).rounded()))
+        guard let cg = source.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let ctx = CGContext(data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return source }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: drawRect.minX * scaleFactor, y: drawRect.minY * scaleFactor,
+                                width: drawRect.width * scaleFactor, height: drawRect.height * scaleFactor))
+        guard let rendered = ctx.makeImage() else { return source }
+        return NSImage(cgImage: rendered, size: targetSize)
     }
 
     override func updateTrackingAreas() {

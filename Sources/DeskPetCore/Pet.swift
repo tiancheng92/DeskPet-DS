@@ -148,6 +148,10 @@ final class Pet {
     private nonisolated(unsafe) var reduceMotionObserver: NSObjectProtocol?
     var criticalThermalState = ProcessInfo.processInfo.thermalState == .critical
     private nonisolated(unsafe) var thermalStateObserver: NSObjectProtocol?
+    /// Low Power Mode, cached from its change notification: reading `isLowPowerModeEnabled` takes a lock and the
+    /// frame-rate policy is evaluated every display-link frame.
+    var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private nonisolated(unsafe) var powerStateObserver: NSObjectProtocol?
     let sprite = SKSpriteNode()
     var positionLocked: () -> Bool = { false }
     var motion = PointerMotion()
@@ -419,6 +423,15 @@ final class Pet {
                 self?.criticalThermalState = ProcessInfo.processInfo.thermalState == .critical
             }
         }
+        powerStateObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+            }
+        }
         // Warm walk/wake caches (~35 MB of cropped frames) lazily when a walk or perch is planned, not at launch.
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -486,6 +499,9 @@ final class Pet {
         }
         if let thermalStateObserver {
             NotificationCenter.default.removeObserver(thermalStateObserver)
+        }
+        if let powerStateObserver {
+            NotificationCenter.default.removeObserver(powerStateObserver)
         }
     }
 

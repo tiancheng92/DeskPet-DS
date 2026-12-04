@@ -22,7 +22,7 @@ extension Pet {
             inMiniGame: gameState != nil,
             hasParticles: sceneHasOverlay(now: now),
             performanceMode: performanceMode,
-            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            lowPower: lowPowerMode,
             idleSeconds: now - lastActiveAt,
             idleClipFPS: idleClip.clipFPS
         )
