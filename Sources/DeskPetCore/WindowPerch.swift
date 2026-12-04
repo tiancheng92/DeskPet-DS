@@ -80,22 +80,21 @@ struct QueryGeneration: Sendable {
     func isCurrent(_ token: UInt64) -> Bool { token == current }
 }
 
-/// Runs WindowServer window-list queries on one serial background queue and hands Sendable snapshots back to the
-/// main actor. The serial queue plus FIFO main-queue delivery keep replies in issue order. In synchronous mode
-/// (the in-process self-test) replies are delivered before `fetch` returns.
-final class WindowListService: Sendable {
-    typealias Provider = @Sendable (WindowQuery) -> [WindowInfo]?
+/// Runs WindowServer window-list queries and hands Sendable snapshots to the caller, always on the main thread
+/// and before `fetch` returns. Never move this off main: `CGWindowListCopyWindowInfo` first synchronises the
+/// connection's in-flight CA transaction while holding the SkyLight connection lock, so a background query that
+/// overlaps a main-thread CA commit (the panel moving mid-throw) stalls both sides until SkyLight's ~500 ms timeout.
+@MainActor
+final class WindowListService {
+    typealias Provider = @MainActor (WindowQuery) -> [WindowInfo]?
 
-    let synchronous: Bool
     private let provider: Provider
-    private let queue = DispatchQueue(label: "lab.deskpet.window-list", qos: .userInteractive)
 
-    init(synchronous: Bool = false, provider: @escaping Provider = WindowListService.copy) {
-        self.synchronous = synchronous
+    init(provider: @escaping Provider = { WindowListService.copy($0) }) {
         self.provider = provider
     }
 
-    /// Synchronous WindowServer snapshot; callable from any thread.
+    /// Synchronous WindowServer snapshot; main thread only (see the type comment).
     static func copy(_ query: WindowQuery) -> [WindowInfo]? {
         let list: NSArray?
         switch query {
@@ -108,18 +107,8 @@ final class WindowListService: Sendable {
         return list.map(WindowInfo.list(from:))
     }
 
-    @MainActor
-    func fetch(_ query: WindowQuery, deliver: @escaping @MainActor @Sendable ([WindowInfo]?) -> Void) {
-        if synchronous {
-            deliver(provider(query))
-            return
-        }
-        queue.async { [provider] in
-            let result = provider(query)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { deliver(result) }
-            }
-        }
+    func fetch(_ query: WindowQuery, deliver: ([WindowInfo]?) -> Void) {
+        deliver(provider(query))
     }
 }
 

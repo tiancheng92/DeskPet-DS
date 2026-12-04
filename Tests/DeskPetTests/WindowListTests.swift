@@ -79,47 +79,17 @@ struct WindowListTests {
     }
 
     @MainActor private final class Recorder {
-        var generation = QueryGeneration()
-        var issuing = true
         var replies: [CGWindowID] = []
-        var applied: [CGWindowID] = []
-        var threads: [String] = []
-        var done: CheckedContinuation<Void, Never>?
     }
 
-    @MainActor @Test func synchronousServiceDeliversBeforeReturning() {
-        let service = WindowListService(synchronous: true) { query in
-            [WindowInfo(id: query == .onScreen ? 1 : 2, layer: 0, bounds: .zero)]
+    @MainActor @Test func serviceDeliversOnMainBeforeReturning() {
+        let service = WindowListService { query in
+            #expect(Thread.isMainThread)
+            return [WindowInfo(id: query == .onScreen ? 1 : 2, layer: 0, bounds: .zero)]
         }
         let recorder = Recorder()
         service.fetch(.onScreen) { recorder.replies += $0?.map(\.id) ?? [] }
         service.fetch(.window(9)) { recorder.replies += $0?.map(\.id) ?? [] }
         #expect(recorder.replies == [1, 2])
-    }
-
-    @MainActor @Test func asynchronousServiceQueriesOffMainAndKeepsIssueOrder() async {
-        let service = WindowListService { query in
-            guard case .window(let id) = query else { return nil }
-            return [WindowInfo(id: id, layer: 0, bounds: .zero, name: Thread.isMainThread ? "main" : "background")]
-        }
-        let recorder = Recorder()
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            recorder.done = done
-            for id in CGWindowID(1)...5 {
-                let token = recorder.generation.next()
-                service.fetch(.window(id)) { rows in
-                    #expect(Thread.isMainThread && !recorder.issuing)
-                    recorder.threads.append(rows?.first?.name ?? "")
-                    recorder.replies.append(id)
-                    // Only the newest query's reply may be applied.
-                    if recorder.generation.isCurrent(token) { recorder.applied.append(id) }
-                    if recorder.replies.count == 5 { recorder.done?.resume() }
-                }
-            }
-            recorder.issuing = false
-        }
-        #expect(recorder.replies == [1, 2, 3, 4, 5])
-        #expect(recorder.applied == [5])
-        #expect(recorder.threads == Array(repeating: "background", count: 5))
     }
 }

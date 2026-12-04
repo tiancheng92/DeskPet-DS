@@ -107,7 +107,7 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     init(testing: Bool = CommandLine.arguments.contains("--self-test"), onLaunch: (@MainActor (DeskPet) -> Void)? = nil) {
         self.testing = testing
         self.onLaunch = onLaunch
-        windowList = WindowListService(synchronous: testing)
+        windowList = WindowListService()
         super.init()
     }
 
