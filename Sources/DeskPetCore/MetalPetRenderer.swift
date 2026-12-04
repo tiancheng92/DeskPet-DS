@@ -194,7 +194,10 @@ final class MetalPetView: NSView {
         metalLayer.isOpaque = false
         metalLayer.backgroundColor = NSColor.clear.cgColor
         metalLayer.framebufferOnly = true
-        metalLayer.maximumDrawableCount = 2
+        // Three drawables (the system default): with only two, `nextDrawable()` blocked the main thread until the
+        // compositor released the previous frame — ~75% of each display-link callback — which delayed the next tick
+        // and dropped frames. The third drawable costs ~0.7 MB.
+        metalLayer.maximumDrawableCount = 3
         metalLayer.presentsWithTransaction = false
         metalLayer.displaySyncEnabled = false
         layer = metalLayer
