@@ -127,12 +127,12 @@ extension Pet {
                         wakeClip.warmMetalCache()
                     }
                 } else if action == .idle && !watchPose && perchState.target == nil {
-                    // Defer walk/wake cache eviction by 30s of continuous idle so back-to-back walks hit warm cache with 0ms stutter.
+                    // After 30 s of continuous idle drop transient decode state; the warm loop frames stay resident.
                     idleEvictDeadline = ProcessInfo.processInfo.systemUptime + 30
                 } else if action.isSleeping || systemResting {
                     idleEvictDeadline = nil
-                    walkClip.evictCache()
-                    wakeClip.evictCache()
+                    walkClip.evictCache(keepingLoop: metalView != nil)
+                    wakeClip.evictCache(keepingLoop: metalView != nil)
                     streamTextures.reset()
                 }
             }

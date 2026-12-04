@@ -741,7 +741,7 @@ final class Clip {
     nonisolated static let streamWatchdog: TimeInterval = 1.0
 
     private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
-    private nonisolated static let warmQueue = DispatchQueue(label: "lab.deskpet.clip.warm", qos: .userInitiated)
+    private nonisolated static let warmQueue = DispatchQueue(label: "lab.deskpet.clip.warm", qos: .utility)
 
     private let url: URL
     private let info: MovieInfo
@@ -1086,18 +1086,22 @@ final class Clip {
     }
 
     /// Releases cached stride/perch `SKTexture`s, Metal pixel buffer ranges, and hit-test masks when idle on desktop.
-    func evictCache() {
+    /// - Parameter keepingLoop: keep the warm loop frames (walk stride / perch breathing). They are what makes the loop
+    /// wrap free: without them every wrap reopens the reader at a keyframe (18–98 ms, a visible hitch two strides into
+    /// a run). Pass `false` only under memory pressure.
+    func evictCache(keepingLoop: Bool = false) {
         clearLowRateCache()
         prewarmTask?.cancel()
         prewarmTask = nil
+        textures?.removeAllObjects()
+        cachedSamples.removeAll(keepingCapacity: false)
+        masks.removeAll(keepingCapacity: false)
+        guard !keepingLoop else { return }
         metalWarm?.cancel()
         metalWarm = nil
         metalWarmFailed = false
-        textures?.removeAllObjects()
-        cachedSamples.removeAll(keepingCapacity: false)
         metalCache.removeAll(keepingCapacity: false)
         metalCacheBytes = 0
-        masks.removeAll(keepingCapacity: false)
         silhouettes.removeAll(keepingCapacity: false)
     }
 

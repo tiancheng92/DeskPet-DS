@@ -223,8 +223,8 @@ final class Pet {
         idleClip.stopStreaming()
         walkClip.stopStreaming()
         wakeClip.stopStreaming()
-        walkClip.evictCache()
-        wakeClip.evictCache()
+        walkClip.evictCache(keepingLoop: metalView != nil)
+        wakeClip.evictCache(keepingLoop: metalView != nil)
         activeReaction?.clip.stopStreaming()
         metalView?.flushCache()
         lastMetalDraw = nil
@@ -452,6 +452,16 @@ final class Pet {
         resize()
         wireGestures()
         play(.idle)
+        if metalView != nil {
+            // Warm the walk stride and perch breathing loops shortly after launch (utility QoS), so even the first run
+            // or perch wraps its loop from memory instead of reopening the decoder mid-stride.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.walkClip.warmMetalCache()
+                    self?.wakeClip.warmMetalCache()
+                }
+            }
+        }
     }
 
     deinit {

@@ -235,8 +235,8 @@ extension Pet {
         if let deadline = idleEvictDeadline, now >= deadline {
             idleEvictDeadline = nil
             if activity == .idle && !perchState.perchedPose && perchState.target == nil {
-                walkClip.evictCache()
-                wakeClip.evictCache()
+                walkClip.evictCache(keepingLoop: metalView != nil)
+                wakeClip.evictCache(keepingLoop: metalView != nil)
                 idleClip.evictMasks()
                 clipLRU.removeAll { $0.clip !== currentClip && $0.clip !== activeReaction?.clip }
                 Clip.purgeSharedMemoryPool()
