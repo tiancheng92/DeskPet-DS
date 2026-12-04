@@ -182,12 +182,14 @@ extension DeskPet {
     @objc func toggleWindowPerch() {
         if windowPerch.followFrontmostWindow {
             windowPerch.stopFollowingFrontmost()
+            watchQuery.invalidate() // Drop an in-flight watch snapshot taken while still following.
             updateWindowPerchMenuItem()
             pet.follow(nil, on: .zero)
             return
         }
         guard !pet.systemResting else { return }
         if pet.activity.isSleeping { pet.play(.wake) }
+        // A one-off, user-initiated synchronous snapshot: the menu needs the answer to show the "no window" bubble.
         if windowPerch.startFollowingFrontmost() != nil {
             updateWindowPerchMenuItem()
             watch.nextPoll = .distantPast

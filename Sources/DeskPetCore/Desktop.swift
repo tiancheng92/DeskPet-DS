@@ -103,40 +103,28 @@ struct FullScreenWindow: Equatable, Sendable {
     let bounds: CGRect
 }
 
-private func windowBounds(_ row: NSDictionary) -> CGRect? {
-    guard let bounds = row[kCGWindowBounds] as? NSDictionary else { return nil }
-    return CGRect(dictionaryRepresentation: bounds as CFDictionary)
-}
-
 // WindowServer uses top-left screen coordinates; AppKit uses bottom-left.
 func fullScreenDisplay(rows: [[String: Any]], pid: pid_t, screens: [CGRect]) -> CGRect? {
-    matchFullScreenWindow(in: rows as NSArray, pid: pid, screens: screens)?.screen
+    matchFullScreenWindow(in: WindowInfo.list(from: rows), pid: pid, screens: screens)?.screen
 }
 
-/// Scans a raw `CGWindowListCopyWindowInfo` result without bridging every row into a Swift dictionary.
-func matchFullScreenWindow(in list: NSArray, pid: pid_t, screens: [CGRect]) -> FullScreenWindow? {
+func matchFullScreenWindow(in list: [WindowInfo], pid: pid_t, screens: [CGRect]) -> FullScreenWindow? {
     guard let top = screens.first?.maxY else { return nil }
-    for case let row as NSDictionary in list {
-        guard (row[kCGWindowOwnerPID] as? NSNumber)?.int32Value == pid,
-              let layer = (row[kCGWindowLayer] as? NSNumber)?.intValue, layer >= 0, layer < NSWindow.Level.mainMenu.rawValue,
-              let rect = windowBounds(row), rect.width > 1 else { continue }
-        let frame = CGRect(x: rect.minX, y: top - rect.maxY, width: rect.width, height: rect.height)
+    for row in list {
+        guard row.pid == pid, row.layer >= 0, row.layer < NSWindow.Level.mainMenu.rawValue, row.bounds.width > 1 else { continue }
+        let frame = row.appKitFrame(desktopTop: top)
         if let screen = screens.first(where: { abs($0.minX - frame.minX) <= 1 && abs($0.minY - frame.minY) <= 1 &&
             abs($0.maxX - frame.maxX) <= 1 && abs($0.maxY - frame.maxY) <= 1 }) {
-            let id = (row[kCGWindowNumber] as? NSNumber)?.uint32Value ?? kCGNullWindowID
-            return FullScreenWindow(screen: screen, windowID: id, bounds: rect)
+            return FullScreenWindow(screen: screen, windowID: row.id, bounds: row.bounds)
         }
     }
     return nil
 }
 
-/// WindowServer bounds of one on-screen window (an O(1) query), or nil once it is gone or hidden.
-func onScreenWindowBounds(id: CGWindowID) -> CGRect? {
-    guard id != kCGNullWindowID,
-          let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as NSArray?,
-          let row = list.firstObject as? NSDictionary,
-          (row[kCGWindowIsOnscreen] as? NSNumber)?.boolValue == true else { return nil }
-    return windowBounds(row)
+/// WindowServer bounds of the window in a `.window(id)` snapshot, or nil once it is gone or hidden.
+func onScreenWindowBounds(in rows: [WindowInfo]?) -> CGRect? {
+    guard let row = rows?.first, row.isOnscreen else { return nil }
+    return row.bounds
 }
 
 /// Detects 5 consecutive clicks on empty desktop space to summon an idle pet to the clicked spot.
@@ -193,20 +181,16 @@ struct DesktopSummonTracker: Sendable {
         at point: CGPoint,
         screenFrame: CGRect,
         visibleFrame: CGRect,
-        rows: [[String: Any]],
+        rows: [WindowInfo],
         desktopTop: CGFloat
     ) -> Bool {
         guard visibleFrame.contains(point) else { return false }
         let cgPoint = CGPoint(x: point.x, y: desktopTop - point.y)
         let screenArea = max(1, screenFrame.width * screenFrame.height)
         for row in rows {
-            guard let layer = row[kCGWindowLayer as String] as? Int,
-                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  rect.width >= 20, rect.height >= 20 else { continue }
-            let alpha = row[kCGWindowAlpha as String] as? Double ?? 1
-            guard alpha > 0.05 else { continue }
-            let owner = row[kCGWindowOwnerName as String] as? String ?? ""
+            let layer = row.layer, rect = row.bounds
+            guard rect.width >= 20, rect.height >= 20, row.alpha > 0.05 else { continue }
+            let owner = row.ownerName
             if owner == "Window Server" || owner == "Dock" || owner == "Wallpaper" { continue }
 
             // Desktop widgets belong to Notification Center below layer 0.

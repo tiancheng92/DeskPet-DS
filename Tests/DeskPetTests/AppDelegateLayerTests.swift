@@ -5,7 +5,7 @@ import Testing
 
 @Suite("App delegate layer")
 struct AppDelegateLayerTests {
-    @Test func fullScreenWindowMatchingWithoutBridging() {
+    @Test func fullScreenWindowMatchingFromSnapshots() {
         let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
         let row: [String: Any] = [
             kCGWindowOwnerPID as String: pid_t(123),
@@ -24,9 +24,9 @@ struct AppDelegateLayerTests {
         #expect(fullScreenDisplay(rows: [smaller], pid: 123, screens: [screen]) == nil)
         #expect(fullScreenDisplay(rows: [menuLevel], pid: 123, screens: [screen]) == nil)
 
-        let match = matchFullScreenWindow(in: [smaller, row] as NSArray, pid: 123, screens: [screen])
+        let match = matchFullScreenWindow(in: WindowInfo.list(from: [smaller, row] as NSArray), pid: 123, screens: [screen])
         #expect(match == FullScreenWindow(screen: screen, windowID: 77, bounds: CGRect(origin: .zero, size: screen.size)))
-        #expect(matchFullScreenWindow(in: [row] as NSArray, pid: 123, screens: []) == nil)
+        #expect(matchFullScreenWindow(in: WindowInfo.list(from: [row]), pid: 123, screens: []) == nil)
     }
 
     @Test func desktopSummonQueriesWindowsOnlyForCompletedGesture() {

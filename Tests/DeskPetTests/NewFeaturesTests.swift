@@ -159,15 +159,16 @@ struct NewFeaturesTests {
                 kCGWindowBounds as String: CGRect(x: 100, y: 80, width: 800, height: 600).dictionaryRepresentation
             ]
         ]
-        let found = WindowPerch.findWindow(id: nil, in: rows, excludingPID: selfPID, desktopTop: 900)
+        let snapshot = WindowInfo.list(from: rows)
+        let found = WindowPerch.findWindow(id: nil, in: snapshot, excludingPID: selfPID, desktopTop: 900)
         #expect(found?.id == 2)
         #expect(found?.ownerName == "Xcode")
         #expect(found?.ownerPID == 200)
         #expect(found?.frame == CGRect(x: 100, y: 220, width: 800, height: 600))
 
-        let byPID = WindowPerch.findWindow(ownerPID: 200, in: rows, excludingPID: selfPID, desktopTop: 900)
+        let byPID = WindowPerch.findWindow(ownerPID: 200, in: snapshot, excludingPID: selfPID, desktopTop: 900)
         #expect(byPID?.id == 2)
-        #expect(WindowPerch.findWindow(ownerPID: 999, in: rows, excludingPID: selfPID, desktopTop: 900) == nil)
+        #expect(WindowPerch.findWindow(ownerPID: 999, in: snapshot, excludingPID: selfPID, desktopTop: 900) == nil)
 
         // Placement: floating window with room on top -> topEdge; maximized window -> bottomRightCorner
         let screen = CGRect(x: 0, y: 70, width: 1512, height: 874)
