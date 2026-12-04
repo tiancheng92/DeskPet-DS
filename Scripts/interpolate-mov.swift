@@ -711,6 +711,92 @@ func writeOriginalClean(frame: RawFrame, outBuf: CVPixelBuffer) {
     }
 }
 
+/// CPU port of `pet_fragment` in Sources/DeskPetCore/MetalPetRenderer.swift (glow = 0, fade = 1), applied to every
+/// emitted frame so the app can show decoded IOSurfaces without a shader. `src` is premultiplied 32BGRA (`srcBPR`
+/// bytes per row); the result is tightly packed, valid premultiplied 32BGRA (rgb <= a). Neighbours are the exact
+/// adjacent texels with clamp-to-edge, as the shader samples at integer texel offsets. Byte thresholds are the
+/// shader's half constants evaluated on unorm8 texels: 0.99h -> 253, 0.96h -> 245, 0.06h -> <= 15, 0.90h -> 230,
+/// 0.095h -> 25.
+func defringe(src: UnsafePointer<UInt8>, srcBPR: Int, width w: Int, height h: Int) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: w * h * 4)
+    // (dx, dy, weight): ring 1 cardinal, ring 1 diagonal, ring 2 cardinal.
+    let taps: [(Int, Int, Float)] = [
+        (1, 0, 0.6667), (-1, 0, 0.6667), (0, 1, 0.6667), (0, -1, 0.6667),
+        (1, 1, 0.4), (-1, 1, 0.4), (1, -1, 0.4), (-1, -1, 0.4),
+        (2, 0, 0.2222), (-2, 0, 0.2222), (0, 2, 0.2222), (0, -2, 0.2222)
+    ]
+    @inline(__always) func smoothstep(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+        let t = max(0, min(1, (x - e0) / (e1 - e0)))
+        return t * t * (3 - 2 * t)
+    }
+    out.withUnsafeMutableBufferPointer { dstBuf in
+        let dst = dstBuf.baseAddress!
+        for y in 0..<h {
+            let row = src + y * srcBPR
+            for x in 0..<w {
+                let p = row + x * 4
+                let d = dst + (y * w + x) * 4
+                let a8 = Int(p[3])
+                if a8 >= 253 { // a >= 0.99: opaque, rgb as decoded
+                    d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 255
+                    continue
+                }
+                if a8 >= 245 { // a >= 0.96: clamp rgb to alpha
+                    d[0] = UInt8(min(a8, Int(p[0]))); d[1] = UInt8(min(a8, Int(p[1]))); d[2] = UInt8(min(a8, Int(p[2]))); d[3] = UInt8(a8)
+                    continue
+                }
+                if a8 <= 15 { continue } // a <= 0.06: cleared
+
+                var sumB: Float = 0, sumG: Float = 0, sumR: Float = 0, sumW: Float = 0
+                for (dx, dy, wt) in taps {
+                    let nx = min(w - 1, max(0, x + dx)), ny = min(h - 1, max(0, y + dy))
+                    let n = src + ny * srcBPR + nx * 4
+                    let na = Int(n[3])
+                    guard na >= 230 else { continue } // n.a >= 0.90
+                    let s = wt / Float(na) // (n.rgb / n.a) * weight, in unit space
+                    sumB += Float(n[0]) * s; sumG += Float(n[1]) * s; sumR += Float(n[2]) * s
+                    sumW += wt
+                }
+                let a = Float(a8) / 255
+                let cleanA = max(0, min(1, (a - 0.04) / 0.94))
+                let inv = 1 / (max(a, 0.01) * 255)
+                let oB = min(1, Float(p[0]) * inv), oG = min(1, Float(p[1]) * inv), oR = min(1, Float(p[2]) * inv)
+                var fB: Float, fG: Float, fR: Float
+                if sumW > 0 {
+                    let trust = 1 - smoothstep(0.15, 0.85, cleanA)
+                    fB = (oB + (sumB / sumW - oB) * trust) * cleanA
+                    fG = (oG + (sumG / sumW - oG) * trust) * cleanA
+                    fR = (oR + (sumR / sumW - oR) * trust) * cleanA
+                } else if a8 >= 25 { // a > 0.095: keep own colour
+                    fB = oB * cleanA; fG = oG * cleanA; fR = oR * cleanA
+                } else {
+                    continue
+                }
+                let outA = Int((cleanA * 255).rounded())
+                guard outA > 0 else { continue }
+                @inline(__always) func q(_ v: Float) -> UInt8 { UInt8(min(outA, max(0, Int((v * 255).rounded())))) }
+                d[0] = q(fB); d[1] = q(fG); d[2] = q(fR); d[3] = UInt8(outA)
+            }
+        }
+    }
+    return out
+}
+
+/// Even-sized bounding box (x, y, w, h) of `bounds` padded by `pad`, clamped to a `fullW` x `fullH` frame.
+func paddedEvenCrop(minX: Int, minY: Int, maxX: Int, maxY: Int, pad: Int, fullW: Int, fullH: Int) -> (x: Int, y: Int, w: Int, h: Int) {
+    guard maxX >= minX, maxY >= minY else { return (0, 0, fullW, fullH) } // nothing visible: keep the full frame
+    func axis(_ lo: Int, _ hi: Int, _ full: Int) -> (Int, Int) {
+        var a = max(0, lo - pad), b = min(full, hi + 1 + pad) // [a, b)
+        if (b - a) % 2 != 0 {
+            if b < full { b += 1 } else if a > 0 { a -= 1 }
+        }
+        return (a, b - a)
+    }
+    let (x, cw) = axis(minX, maxX, fullW)
+    let (y, ch) = axis(minY, maxY, fullH)
+    return (x, y, cw, ch)
+}
+
 func makeCGImage(from pb: CVPixelBuffer) -> CGImage? {
     CVPixelBufferLockBaseAddress(pb, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
@@ -932,16 +1018,6 @@ func main() throws {
     try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tmpDir) }
     let tmpURL = tmpDir.appendingPathComponent(outURL.lastPathComponent)
-    let movieWriter = try HEVCAlphaMovieWriter(
-        outputURL: tmpURL,
-        width: w,
-        height: h,
-        fps: opts.targetFPS,
-        quality: opts.quality,
-        alphaQuality: opts.alphaQuality,
-        kf: opts.keyFrameInterval,
-        useHW: opts.useHardwareEncoder
-    )
 
     let srcAttrs = rgbCfg.sourcePixelBufferAttributes
     let dstAttrs = rgbCfg.destinationPixelBufferAttributes
@@ -973,9 +1049,33 @@ func main() throws {
     var previewCaptures: [(label: String, image: CGImage)] = []
     let previewSourceIdx = min(sourceFrames.count - 2, 178) // near f445 where old script exploded on 写代码
 
+    // Pass 1 keeps every emitted frame (defringed, full size) and the union of their visible pixels (alpha >= 16);
+    // pass 2 below encodes them cropped to that union.
+    var emitted: [[UInt8]] = []
+    var unionMinX = Int.max, unionMinY = Int.max, unionMaxX = -1, unionMaxY = -1
+
+    /// Defringes `pb` in place (so previews show what ships) and queues it for encoding.
     func emitFrame(_ pb: CVPixelBuffer) throws {
-        let pts = CMTime(value: outIndex, timescale: Int32(opts.targetFPS))
-        try movieWriter.encode(pb, pts: pts)
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+        let clean = defringe(src: UnsafePointer(base), srcBPR: bpr, width: w, height: h)
+        clean.withUnsafeBufferPointer { px in
+            for y in 0..<h {
+                memcpy(base + y * bpr, px.baseAddress! + y * w * 4, w * 4)
+                var rowMin = Int.max, rowMax = -1
+                for x in 0..<w where px[(y * w + x) * 4 + 3] >= 16 {
+                    if rowMin == Int.max { rowMin = x }
+                    rowMax = x
+                }
+                if rowMax >= 0 {
+                    unionMinX = min(unionMinX, rowMin); unionMaxX = max(unionMaxX, rowMax)
+                    unionMinY = min(unionMinY, y); unionMaxY = max(unionMaxY, y)
+                }
+            }
+        }
+        emitted.append(clean)
         outIndex += 1
     }
 
@@ -1002,10 +1102,10 @@ func main() throws {
         if emitSourceBefore {
             let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
             writeOriginalClean(frame: currFrame, outBuf: outPB)
+            try emitFrame(outPB)
             if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
                 previewCaptures.append(("orig_\(i)", cg))
             }
-            try emitFrame(outPB)
         }
 
         if countChangedPixels(currFrame, nextFrame) < 20 {
@@ -1013,10 +1113,10 @@ func main() throws {
             for p in phases {
                 let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
                 writeLinearBlend(curr: currFrame, next: nextFrame, phase: p, outBuf: outPB)
+                try emitFrame(outPB)
                 if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
                     previewCaptures.append(("static_\(p)", cg))
                 }
-                try emitFrame(outPB)
             }
         } else {
             let srcPTS = CMTime(value: Int64(i), timescale: 24)
@@ -1073,10 +1173,10 @@ func main() throws {
                     outBuf: outPB
                 )
                 if !ok { fallbackCount += 1 }
+                try emitFrame(outPB)
                 if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
                     previewCaptures.append(("interp_\(phases[idx])", cg))
                 }
-                try emitFrame(outPB)
             }
         }
 
@@ -1172,6 +1272,33 @@ func main() throws {
         }
     }
 
+    // Pass 2: encode only the union bounding box of everything emitted (clip and tail), padded by 2 px and even-sized.
+    let crop = paddedEvenCrop(minX: unionMinX, minY: unionMinY, maxX: unionMaxX, maxY: unionMaxY, pad: 2, fullW: w, fullH: h)
+    let movieWriter = try HEVCAlphaMovieWriter(
+        outputURL: tmpURL,
+        width: crop.w,
+        height: crop.h,
+        fps: opts.targetFPS,
+        quality: opts.quality,
+        alphaQuality: opts.alphaQuality,
+        kf: opts.keyFrameInterval,
+        useHW: opts.useHardwareEncoder
+    )
+    for index in emitted.indices {
+        let pb = makePixelBuffer(width: crop.w, height: crop.h, templateAttributes: nil)
+        CVPixelBufferLockBaseAddress(pb, [])
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let base = CVPixelBufferGetBaseAddress(pb)!
+        memset(base, 0, bpr * crop.h)
+        emitted[index].withUnsafeBytes { px in
+            for y in 0..<crop.h {
+                memcpy(base + y * bpr, px.baseAddress! + ((crop.y + y) * w + crop.x) * 4, crop.w * 4)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        try movieWriter.encode(pb, pts: CMTime(value: Int64(index), timescale: Int32(opts.targetFPS)))
+        emitted[index] = []
+    }
     let encodedFrames = try movieWriter.finish()
     guard encodedFrames == outIndex else {
         try? FileManager.default.removeItem(at: tmpURL)
@@ -1189,10 +1316,10 @@ func main() throws {
 
     let elapsed = Date().timeIntervalSince(startWall)
     let outSize = (try? FileManager.default.attributesOfItem(atPath: outURL.path)[.size] as? Int) ?? 0
-    print(String(format: "RESULT|%@|%d|%lld|%d|%d|%.2f|fb=%d|st=%d|tail=%d|tailfb=%d",
+    print(String(format: "RESULT|%@|%d|%lld|%d|%d|%.2f|fb=%d|st=%d|tail=%d|tailfb=%d|src=%d,%d|crop=%d,%d,%d,%d",
                  inURL.deletingPathExtension().lastPathComponent,
                  sourceFrames.count, encodedFrames, srcSize, outSize, elapsed, fallbackCount, staticBypassCount,
-                 tailLength, tailFallbacks))
+                 tailLength, tailFallbacks, w, h, crop.x, crop.y, crop.w, crop.h))
 }
 
 try main()
