@@ -107,6 +107,8 @@ final class Pet {
 
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let view = CharacterView(frame: .zero)
+    /// Core Animation particle effects, kept above the character views (see `Pet+Effects.swift`).
+    let effects = PetEffectView(frame: .zero)
     let metalView: MetalPetView?
     var lastMetalDraw: (clip: ObjectIdentifier, sample: Int, transform: MetalPetView.Transform)?
     /// The frame currently on the Metal layer, whatever clip it came from. While a newly requested frame is still
@@ -423,6 +425,7 @@ final class Pet {
         } else {
             panel.contentView = view
         }
+        effects.attach(to: panel.contentView)
         view.allowsTransparency = true
         view.ignoresSiblingOrder = true
         view.shouldCullNonVisibleNodes = true

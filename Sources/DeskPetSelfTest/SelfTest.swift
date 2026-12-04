@@ -157,19 +157,25 @@ extension DeskPet {
         pet.tick(at:clock+2)
         pet.tick(at:clock+30)
         let scene = pet.view.scene!
-        let beforeStroke = scene.children.count
+        let sceneNodes = scene.children.count
+        let beforeStroke = pet.effects.liveEffects.count
         let slide = CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:2,wheel1:0,wheel2:8,wheel3:0)!
         slide.setIntegerValueField(.scrollWheelEventScrollPhase,value:Int64(CGScrollPhase.changed.rawValue))
         slide.setIntegerValueField(.scrollWheelEventMomentumPhase,value:Int64(CGMomentumScrollPhase.continuous.rawValue))
         pet.panel.ignoresMouseEvents = false
         pet.view.scrollWheel(with:NSEvent(cgEvent:slide)!)
-        precondition(scene.children.count == beforeStroke)
+        precondition(pet.effects.liveEffects.count == beforeStroke)
         slide.setIntegerValueField(.scrollWheelEventMomentumPhase,value:0)
         pet.view.scrollWheel(with:NSEvent(cgEvent:slide)!)
         pet.view.scrollWheel(with:NSEvent(cgEvent:slide)!)
-        precondition(scene.children.count == beforeStroke+1 && pet.perchedPose)
-        let heart = scene.children.last as? SKShapeNode
-        precondition(heart?.hasActions() == true && heart?.fillColor.usingColorSpace(.sRGB)?.blueComponent ?? 0 > 0.8)
+        precondition(pet.effects.liveEffects.count == beforeStroke+1 && pet.effects.isAnimating && pet.perchedPose)
+        // Hearts are Core Animation layers above the character, not SpriteKit nodes.
+        precondition(scene.children.count == sceneNodes && pet.panel.contentView?.subviews.last === pet.effects)
+        precondition(pet.effects.hitTest(NSPoint(x:pet.effects.bounds.midX,y:pet.effects.bounds.midY)) == nil)
+        let heart = pet.effects.liveEffects.last
+        let heartShape = heart?.sublayers?.first as? CAShapeLayer
+        precondition(heart?.superlayer === pet.effects.layer && heart?.animation(forKey:"effect") != nil && heartShape?.animation(forKey:"effect") != nil)
+        precondition(heartShape?.fillColor.flatMap { NSColor(cgColor:$0)?.usingColorSpace(.sRGB)?.blueComponent } ?? 0 > 0.8)
         precondition(pet.stroke(now:clock+30))
         precondition(!pet.stroke(now:clock+30.1) && pet.perchedPose)
         pet.follow(nil,on:.zero)
@@ -196,6 +202,7 @@ extension DeskPet {
         precondition(NSFont.speechBubbleText.fontName == "SSRuanTangTi" && NSFont.speechBubbleText.pointSize == 16)
         try! checkMovieCatalog()
         testMetalFrameNeverKeepsStaleTransform()
+        testEffectLayerLifecycle()
         try! testSystemRest()
         try! testAttendance()
         for facingRight in [false, true] {
@@ -1175,6 +1182,42 @@ extension DeskPet {
         let facts = try store!.memories()
         precondition(facts.isEmpty)
         print("通过：文档与截图混发、移除、附件单独发送、部分上传失败重试、重开记录与过期引用。")
+    }
+
+    /// Blink, sparkle and catch-score effects are Core Animation layers that remove themselves and report idle once.
+    private func testEffectLayerLifecycle() {
+        let effects = pet.effects
+        precondition(!effects.isAnimating && pet.panel.contentView?.subviews.last === effects)
+        let sceneNodes = pet.view.scene?.children.count
+        var idleCalls = 0
+        let restoreIdle = effects.onIdle
+        effects.onIdle = { idleCalls += 1 }
+        defer { effects.onIdle = restoreIdle }
+        for arriving in [true, false] {
+            for reduceMotion in [false, true] {
+                pet.reduceMotionEnabled = reduceMotion
+                pet.spawnBlinkEffect(arriving: arriving)
+                // Outer + inner ring, beam, 5 bubbles and 4 stars; only the fading outer ring with Reduce Motion.
+                precondition(effects.liveEffects.count == (reduceMotion ? 1 : 12))
+                let ring = effects.liveEffects.first?.sublayers?.first as? CAShapeLayer
+                precondition(ring?.shadowRadius ?? 0 > 2 && ring?.shadowOffset == .zero && ring?.shadowOpacity ?? 0 > 0.9)
+                precondition((ring?.animation(forKey:"effect") != nil) == !reduceMotion)
+                let deadline = Date().addingTimeInterval(3)
+                while effects.isAnimating && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+                precondition(!effects.isAnimating && effects.layer?.sublayers?.contains { $0.animation(forKey:"effect") != nil } != true,
+                             "闪现特效未按时移除")
+            }
+        }
+        pet.reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        pet.spawnAffectionSparkle()
+        pet.spawnCatchScore(3)
+        let labels = effects.liveEffects.compactMap { $0.sublayers?.first as? CATextLayer }
+        precondition(labels.count == 2 && labels.allSatisfy { $0.contentsScale == (pet.panel.backingScaleFactor) })
+        precondition(effects.liveEffects.first.map { abs($0.position.y - pet.panel.frame.height * 0.78) < 0.5 } == true)
+        let deadline = Date().addingTimeInterval(3)
+        while effects.isAnimating && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        precondition(!effects.isAnimating && idleCalls == 5 && pet.view.scene?.children.count == sceneNodes, "特效应全部移除且每次归零回调一次")
+        print("通过：闪现、亲密度与接住得分特效以 Core Animation 图层播放并自行移除。")
     }
 
     /// Regression: a blink stretched / faded / glowing frame must not stay on the Metal layer when the next clip's
