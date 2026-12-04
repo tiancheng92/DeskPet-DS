@@ -61,6 +61,7 @@ extension Pet {
         if metalView != nil { clip.prefetchMetalStart() } else { clip.prefetchStart() }
         activeReaction = (action, clip, now, false)
         if metalView != nil { firstFrameHold = (ObjectIdentifier(clip), now) }
+        idleStartPrimed = false
     }
 
     func preview(_ action: Activity) {
@@ -86,6 +87,7 @@ extension Pet {
 
     func start(_ requested: Activity, direction: String?, risingFrom: Int? = nil, explicitTarget: CGPoint? = nil, ignorePositionLock: Bool = false) {
         perchState.riseFrame = risingFrom
+        idleStartPrimed = false
         var action = requested == .walk && !systemResting && !ignorePositionLock && positionLocked() ? Activity.idle : requested
         if action.isSleeping {
             pending.removeAll()

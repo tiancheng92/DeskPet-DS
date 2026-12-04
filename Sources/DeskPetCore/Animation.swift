@@ -2,24 +2,25 @@ import AppKit
 
 struct IdleRest: Sendable {
     let after: Activity
-    private let duration: TimeInterval
+    /// Actual rest length: a whole number of idle loops at the clip's native frame rate, closest to the requested
+    /// seconds. (Stretching playback to hit the requested length instead slowed 60 fps breathing to 40–55 fps and
+    /// repeated every few frames on a 60 Hz display.)
+    let duration: TimeInterval
     private let clipFrames: Int
-    private let totalFrames: Int
+    private let clipFPS: Int
 
     init(after: Activity, clipFrames: Int, clipFPS: Int = Clip.movieFPS, seconds: Int = Int.random(in: 30...60)) {
         self.after = after
-        self.clipFrames = clipFrames
-        duration = Double(seconds)
-        // Fit whole breaths into the chosen interval without exceeding 60 Hz frame pacing.
-        let idealCycles = max(1, Int((duration * Double(max(1, clipFPS)) / Double(clipFrames)).rounded()))
-        let maxCyclesAt60Hz = max(1, Int(duration * 60.0 / Double(clipFrames)))
-        let cycles = min(idealCycles, maxCyclesAt60Hz)
-        totalFrames = cycles * clipFrames
+        self.clipFrames = max(1, clipFrames)
+        self.clipFPS = max(1, clipFPS)
+        let loopSeconds = Double(self.clipFrames) / Double(self.clipFPS)
+        let cycles = max(1, Int((Double(seconds) / loopSeconds).rounded()))
+        duration = Double(cycles) * loopSeconds
     }
 
     func frame(at elapsed: TimeInterval) -> Int? {
         guard elapsed < duration else { return nil }
-        return min(totalFrames - 1, Int(elapsed / duration * Double(totalFrames))) % clipFrames
+        return Int(max(0, elapsed) * Double(clipFPS)) % clipFrames
     }
 }
 

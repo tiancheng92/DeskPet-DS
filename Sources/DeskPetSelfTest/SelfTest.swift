@@ -216,13 +216,17 @@ extension DeskPet {
         let breathingFrames = pet.idleClip.sampleCount
         for seconds in 30...60 {
             let rest = IdleRest(after:.violin,clipFrames:breathingFrames,clipFPS:pet.idleClip.clipFPS,seconds:seconds)
+            // Native frame rate: one idle sample per tick at the clip's own rate, ending on the loop seam.
+            let fps = Double(pet.idleClip.clipFPS)
+            let ticks = Int((rest.duration * fps).rounded())
+            precondition(ticks % breathingFrames == 0 && abs(rest.duration - Double(seconds)) <= Double(breathingFrames) / fps / 2 + 1e-9)
             var previous = -1
-            for tick in 0..<(seconds * Pet.motionFPS) {
-                let frame = rest.frame(at:Double(tick)/Double(Pet.motionFPS))!
-                precondition(frame == previous || frame == (previous+1) % breathingFrames)
+            for tick in 0..<ticks {
+                let frame = rest.frame(at:(Double(tick)+0.5)/fps)!
+                precondition(frame == (previous+1) % breathingFrames)
                 previous = frame
             }
-            precondition(previous == breathingFrames-1 && rest.frame(at:Double(seconds)) == nil)
+            precondition(previous == breathingFrames-1 && rest.frame(at:rest.duration) == nil)
         }
         pet.play(.violin)
         let duration = Double(pet.currentClip.sampleCount) / Double(pet.currentClip.clipFPS)
@@ -234,7 +238,7 @@ extension DeskPet {
             pet.tick(at:restStart+Double(second))
             precondition(pet.activity == .idle)
         }
-        pet.tick(at:restStart+60.1)
+        pet.tick(at:restStart+60.6) // longest rest: 6 whole 601-frame loops = 60.1 s
         // An unreachable walk can immediately start a fresh idle clip at frame zero.
         precondition(pet.activity != .idle || pet.lastFrame == 0)
         pet.play(.idle)

@@ -3,6 +3,18 @@ import SpriteKit
 
 // Per-frame state machine that advances motion, travel and animation playback.
 extension Pet {
+    /// Seconds before a one-shot clip ends at which idle's first frames are decoded in the background, so the switch
+    /// back to idle never waits on (or holds) a cold idle frame.
+    static let idleStartLead: TimeInterval = 0.5
+
+    /// Prefetches idle from sample 0 once per clip when the clip that is playing is about to end.
+    func primeIdleStart(remainingSamples: Int, fps: Int) {
+        guard metalView != nil, !idleStartPrimed, displayedClip !== idleClip,
+              Double(remainingSamples) <= Self.idleStartLead * Double(max(1, fps)) else { return }
+        idleStartPrimed = true
+        idleClip.prefetchMetalStart()
+    }
+
     func tick(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         firstFrameMissed = false
         step(at: now)
@@ -87,6 +99,7 @@ extension Pet {
             let elapsed = Int(max(0, now - current.started) * Double(clip.clipFPS))
             if current.action == .lift || elapsed < clip.sampleCount {
                 let index = min(elapsed, clip.sampleCount - 1)
+                if current.action != .lift && activity == .idle { primeIdleStart(remainingSamples: clip.sampleCount - index, fps: clip.clipFPS) }
                 if heldAt == nil { heldAt = now }
                 let decodeStart = ProcessInfo.processInfo.systemUptime
                 firstFrameMissed = false
@@ -256,6 +269,9 @@ extension Pet {
                     if activity == .doze { start(.sleep, direction: nil) }
                     else { advance() }
                     return
+                }
+                if activity != .sleep && activity != .think && activity != .doze && pending.isEmpty {
+                    primeIdleStart(remainingSamples: currentClip.sampleCount - sample, fps: currentClip.clipFPS)
                 }
                 index = sample % currentClip.sampleCount
             }

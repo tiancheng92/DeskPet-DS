@@ -83,15 +83,24 @@ struct CoreAndMotionTests {
     }
 
     @Test func walkAndIdleAnimationMath() {
-        let rest = IdleRest(after: .violin, clipFrames: 241, seconds: 40)
-        var previous = -1
-        for tick in 0..<(40 * 60) {
-            let frame = rest.frame(at: Double(tick) / 60)!
-            #expect(frame == previous || frame == (previous + 1) % 241)
-            previous = frame
+        // Native-rate playback: a 60 fps idle advances exactly one sample per 60 Hz tick (no repeats, no skips),
+        // and the rest length snaps to whole loops so it ends right on the loop seam.
+        for seconds in [15, 30, 37, 45, 60, 75] {
+            let rest = IdleRest(after: .violin, clipFrames: 601, clipFPS: 60, seconds: seconds)
+            #expect(abs(rest.duration - Double(seconds)) <= 601.0 / 60 / 2 + 1e-9)
+            let ticks = Int((rest.duration * 60).rounded())
+            #expect(ticks % 601 == 0)
+            var previous = -1
+            for tick in 0..<ticks {
+                let frame = rest.frame(at: (Double(tick) + 0.5) / 60)!
+                #expect(frame == (previous + 1) % 601)
+                previous = frame
+            }
+            #expect(previous == 600)
+            #expect(rest.frame(at: rest.duration) == nil)
         }
-        #expect(previous == 240)
-        #expect(rest.frame(at: 40) == nil)
+        let legacy = IdleRest(after: .violin, clipFrames: 241, seconds: 40)
+        #expect(abs(legacy.duration - 4 * 241.0 / 24) < 1e-9)
 
         let longRun = WalkPlayback(distance: 2000, spriteWidth: Clip.canvas.width)
         for tick in 27..<127 {

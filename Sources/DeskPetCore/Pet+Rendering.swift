@@ -137,7 +137,7 @@ extension Pet {
             if clip.frameInCanvas != displayedCanvasRect || panel.frame.size != lastLayoutPanelSize {
                 layoutSprite(for: clip.frameInCanvas)
             }
-            let transform = MetalPetView.Transform(
+            var transform = MetalPetView.Transform(
                 panelSize: panel.frame.size,
                 canvasRect: clip.frameInCanvas,
                 canvasSize: Clip.canvas,
@@ -149,6 +149,17 @@ extension Pet {
                 hydroGlow: hydroGlow
             )
             let clipID = ObjectIdentifier(clip)
+            // Ongoing settle after a clip switch: the incoming clip eases from the outgoing pose's placement to its own.
+            var settleNow = CGVector.zero
+            if let settle = transitionSettle {
+                if case .desktop = mode, blinkTravel == nil, let remaining = settle.offset(at: now) {
+                    settleNow = remaining
+                    transform.position.x += remaining.dx
+                    transform.position.y += remaining.dy
+                } else {
+                    transitionSettle = nil
+                }
+            }
             var activeFade = clipCrossfade
             if let fade = activeFade,
                fade.toClip != clipID || fade.fromTransform.panelSize != transform.panelSize || blinkTravel != nil || now - fade.started >= fade.duration {
@@ -158,6 +169,22 @@ extension Pet {
             let needsDraw = activeFade != nil || lastMetalDraw?.clip != clipID || lastMetalDraw?.sample != index || lastMetalDraw?.transform != transform
             if needsDraw {
                 if let frame = clip.metalFrame(sample: index) {
+                    if let prev = lastShownMetalFrame, prev.clip != clipID, let prevTransform = lastMetalDraw?.transform,
+                       case .desktop = mode, blinkTravel == nil, now - lastMetalDrawAt < 0.3,
+                       prevTransform.panelSize == transform.panelSize,
+                       let outgoing = prev.frame.stance(), let incoming = frame.stance() {
+                        // Align the incoming clip with where the character visibly stands right now (including any
+                        // settle still in progress), then let it ease back to its own placement.
+                        let scale = transform.panelSize.width / Clip.canvas.width
+                        let base = TransitionSettle.make(from: outgoing, outgoingXScale: prevTransform.xScale,
+                                                         to: incoming, incomingXScale: transform.xScale,
+                                                         canvasToPanel: scale, now: now)
+                        let total = CGVector(dx: (base?.offset.dx ?? 0) + settleNow.dx, dy: (base?.offset.dy ?? 0) + settleNow.dy)
+                        transform.position.x += total.dx - settleNow.dx
+                        transform.position.y += total.dy - settleNow.dy
+                        transitionSettle = hypot(total.dx, total.dy) >= TransitionSettle.minimumPoints
+                            ? TransitionSettle(offset: total, started: now) : nil
+                    }
                     if activeFade == nil,
                        !reduceMotionEnabled,
                        blinkTravel == nil,
@@ -187,6 +214,7 @@ extension Pet {
                     }
                     if drawMetal(frame, transform: transform, blendFrom: blendFrom, in: metalView) {
                         lastMetalDraw = (clipID, index, transform)
+                        lastMetalDrawAt = now
                         lastShownMetalFrame = (clipID, index, frame)
                         displayedClip = clip
                         displayedSample = index
@@ -209,6 +237,7 @@ extension Pet {
                        lastMetalDraw?.transform != transform,
                        drawMetal(shown.frame, transform: transform, in: metalView) {
                         lastMetalDraw = (shown.clip, shown.sample, transform)
+                        lastMetalDrawAt = now
                     }
                 }
             }
@@ -224,6 +253,7 @@ extension Pet {
             }
         } else {
             skClearUntil = -.infinity
+            transitionSettle = nil
             if let metalView, !metalView.isHidden {
                 metalView.isHidden = true
                 lastMetalDraw = nil
@@ -263,5 +293,38 @@ extension Pet {
         let atTip = peeking && overTuckedHead(pointer, size: panel.frame.size)
         let ignores = !view.pressed && !atTip && !hitsCharacter(pointer, clip: clip, sample: index)
         if panel.ignoresMouseEvents != ignores { panel.ignoresMouseEvents = ignores }
+    }
+}
+
+extension MetalFrame {
+    /// Stance of the character in this frame (canvas space). Scans the alpha plane at a 2-pixel step;
+    /// only called on clip switches (~0.3 ms for a full 640x360 frame).
+    func stance(alphaThreshold: UInt8 = 128) -> FrameStance? {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        guard width > 0, height > 0 else { return nil }
+        var sumX = 0, count = 0, bottom = -1
+        var y = 0
+        while y < height {
+            let row = base + y * rowBytes
+            var x = 0
+            while x < width {
+                if row[x * 4 + 3] >= alphaThreshold {
+                    sumX += x
+                    count += 1
+                    bottom = y
+                }
+                x += 2
+            }
+            y += 2
+        }
+        guard count > 0 else { return nil }
+        let sx = canvasRect.width / CGFloat(width), sy = canvasRect.height / CGFloat(height)
+        // Buffer row 0 is the top of the image, which maps to `canvasRect.maxY`.
+        return FrameStance(centerX: canvasRect.minX + (CGFloat(sumX) / CGFloat(count) + 0.5) * sx,
+                           feetY: canvasRect.maxY - CGFloat(bottom + 1) * sy)
     }
 }

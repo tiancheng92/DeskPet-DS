@@ -335,3 +335,55 @@ enum CornerPeek {
         return poseCount / 2 + Int((Double(poseCount / 2) * wave).rounded())
     }
 }
+
+// MARK: - Clip transitions
+
+/// Where the character stands in a frame, in canvas coordinates (bottom-left origin, `Clip.canvas` space).
+struct FrameStance: Equatable, Sendable {
+    /// Horizontal centre of mass of the opaque silhouette.
+    var centerX: CGFloat
+    /// Lowest opaque row (the feet).
+    var feetY: CGFloat
+}
+
+/// Hides the positional "jump" when playback switches between clips whose poses are not aligned (a walk that stops
+/// mid-stride, an interrupted action, an action starting from an arbitrary idle frame): the incoming clip is first
+/// shifted so the character stays exactly where she was, then eased back to its own placement.
+struct TransitionSettle: Equatable, Sendable {
+    static let duration: TimeInterval = 0.28
+    /// Larger horizontal gaps are a real change of pose/placement (lying down, props); leave those alone.
+    static let maxCanvasDX: CGFloat = 14
+    /// Feet are only re-aligned for small vertical gaps so jumps / lying poses are not dragged up or down.
+    static let maxCanvasDY: CGFloat = 5
+    /// Gaps below this (in panel points) are invisible; no settle is started.
+    static let minimumPoints: CGFloat = 0.6
+
+    /// Offset (panel points) applied to the incoming clip at the start of the settle.
+    let offset: CGVector
+    let started: TimeInterval
+
+    /// Canvas → panel scale and the horizontal mirroring of each side (`xScale` sign).
+    static func make(from outgoing: FrameStance, outgoingXScale: CGFloat,
+                     to incoming: FrameStance, incomingXScale: CGFloat,
+                     canvasToPanel scale: CGFloat, now: TimeInterval) -> TransitionSettle? {
+        let half = Clip.canvas.width / 2
+        // Mirroring flips a canvas x around the canvas centre.
+        let outX = half + (outgoing.centerX - half) * (outgoingXScale < 0 ? -1 : 1)
+        let inX = half + (incoming.centerX - half) * (incomingXScale < 0 ? -1 : 1)
+        let canvasDX = outX - inX
+        let canvasDY = outgoing.feetY - incoming.feetY
+        guard abs(canvasDX) <= maxCanvasDX else { return nil }
+        let dx = canvasDX * scale
+        let dy = abs(canvasDY) <= maxCanvasDY ? canvasDY * scale : 0
+        guard hypot(dx, dy) >= minimumPoints else { return nil }
+        return TransitionSettle(offset: CGVector(dx: dx, dy: dy), started: now)
+    }
+
+    /// Remaining offset at `now` (ease-out cubic to zero), or `nil` once the settle is over.
+    func offset(at now: TimeInterval) -> CGVector? {
+        let u = (now - started) / Self.duration
+        guard u < 1 else { return nil }
+        let k = CGFloat(u <= 0 ? 1 : pow(1 - u, 3))
+        return CGVector(dx: offset.dx * k, dy: offset.dy * k)
+    }
+}

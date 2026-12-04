@@ -119,6 +119,12 @@ final class Pet {
     /// SpriteKit keeps rendering until this uptime so it presents a clean frame (sprite hidden / last overlay gone)
     /// before pausing; a paused `SKView` otherwise freezes whatever it drew last on top of the Metal layer.
     var skClearUntil: TimeInterval = -.infinity
+    /// Positional ease that hides pose jumps when the displayed clip changes (see `TransitionSettle`).
+    var transitionSettle: TransitionSettle?
+    /// Whether idle's first frames were already prefetched for the clip that is ending (reset per clip start).
+    var idleStartPrimed = false
+    /// When the Metal layer last received a frame; a switch only aligns to a frame that is still on screen.
+    var lastMetalDrawAt: TimeInterval = -.infinity
     /// Whether SpriteKit overlays were on screen at the previous `display` call.
     var hadSceneOverlay = false
     /// Longest a newly started clip (or reaction) holds its clock while its first frame is decoded off-main.
@@ -220,6 +226,7 @@ final class Pet {
         metalView?.flushCache()
         lastMetalDraw = nil
         clipCrossfade = nil
+        transitionSettle = nil
         view.isPaused = true
     }
 

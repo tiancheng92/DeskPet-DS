@@ -284,4 +284,38 @@ struct PetMotionRulesTests {
         #expect(indices.allSatisfy { (0..<CornerPeek.poseCount).contains($0) })
         #expect(indices.contains { $0 > 6 } && indices.contains { $0 < 6 })
     }
+
+    @Test func transitionSettleAlignsThenEasesOut() {
+        let idle = FrameStance(centerX: 191.4, feetY: 40)
+        let running = FrameStance(centerX: 198.0, feetY: 40)   // walk loop leans ~6.6 canvas px forward
+        let scale: CGFloat = 0.72                                // 277 pt panel / 384 canvas
+        let settle = TransitionSettle.make(from: running, outgoingXScale: 1, to: idle, incomingXScale: 1, canvasToPanel: scale, now: 10)
+        #expect(settle != nil)
+        #expect(abs(settle!.offset.dx - 6.6 * scale) < 1e-6 && settle!.offset.dy == 0)
+        // Starts fully aligned, eases out monotonically, and is gone after `duration`.
+        #expect(settle!.offset(at: 10) == settle!.offset)
+        var previous = settle!.offset.dx
+        for step in 1..<28 {
+            let remaining = settle!.offset(at: 10 + Double(step) / 100)!.dx
+            #expect(remaining < previous && remaining > 0)
+            previous = remaining
+        }
+        #expect(settle!.offset(at: 10 + TransitionSettle.duration + 1e-6) == nil)
+
+        // Mirrored playback flips canvas x around the centre: a mirrored lean forward becomes a lean to the left.
+        let mirrored = TransitionSettle.make(from: running, outgoingXScale: -1, to: idle, incomingXScale: -1, canvasToPanel: scale, now: 0)!
+        #expect(abs(mirrored.offset.dx + 6.6 * scale) < 1e-6)
+        // Aligned poses (tails that already land on idle) start no settle.
+        #expect(TransitionSettle.make(from: idle, outgoingXScale: 1, to: FrameStance(centerX: 191.6, feetY: 40.3),
+                                      incomingXScale: 1, canvasToPanel: scale, now: 0) == nil)
+        // Big gaps are real pose changes (lying down, props): left alone. Feet only follow small vertical gaps.
+        #expect(TransitionSettle.make(from: FrameStance(centerX: 220, feetY: 40), outgoingXScale: 1, to: idle,
+                                      incomingXScale: 1, canvasToPanel: scale, now: 0) == nil)
+        let hop = TransitionSettle.make(from: FrameStance(centerX: 195, feetY: 52), outgoingXScale: 1, to: idle,
+                                        incomingXScale: 1, canvasToPanel: scale, now: 0)!
+        #expect(hop.offset.dy == 0 && hop.offset.dx > 0)
+        let step = TransitionSettle.make(from: FrameStance(centerX: 191.4, feetY: 43), outgoingXScale: 1, to: idle,
+                                         incomingXScale: 1, canvasToPanel: scale, now: 0)!
+        #expect(abs(step.offset.dy - 3 * scale) < 1e-6)
+    }
 }
