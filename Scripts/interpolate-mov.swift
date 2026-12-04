@@ -7,13 +7,20 @@ import Foundation
 import VideoToolbox
 
 // Pure native Swift offline 24fps -> 60fps (or 48fps) transparent HEVC-with-Alpha interpolator
-// using macOS 15.4+ VideoToolbox VTFrameProcessor (separate bleed-dilated RGB + Alpha planes)
-// paired with offline Software HEVC-with-Alpha VBR encoding (B-frames, non-realtime RDO, fast-start moov)
-// for visually-lossless quality at ~55-70% smaller file size while keeping 100% Apple Silicon HW decode.
+// using macOS 15.4+ VideoToolbox VTOpticalFlowConfiguration + VTFrameRateConversionConfiguration
+// (shared optical flow computed from textured premultiplied RGB, applied in lockstep to both
+// BFS-dilated straight-RGB and Alpha planes, with envelope/area safety fallback)
+// paired with offline Software HEVC-with-Alpha VBR encoding (B-frames, non-realtime RDO, fast-start moov).
 
 guard #available(macOS 15.4, *) else {
     fputs("Error: requires macOS 15.4+ for VTFrameRateConversionConfiguration.\n", stderr)
     exit(1)
+}
+
+struct CanvasRectSpec {
+    let width: Double
+    let height: Double
+    let top: Double
 }
 
 struct Options {
@@ -25,12 +32,23 @@ struct Options {
     let keyFrameInterval: Int
     let useHardwareEncoder: Bool
     let previewPNG: String?
+    let tailTargetPath: String?
+    let tailFrames: Int
+    let tailFlipX: Bool
+    let srcRect: CanvasRectSpec?
+    let tailRect: CanvasRectSpec?
+}
+
+func parseRectSpec(_ s: String) -> CanvasRectSpec? {
+    let parts = s.split(separator: ",").compactMap { Double($0) }
+    guard parts.count == 3, parts[0] > 0, parts[1] > 0 else { return nil }
+    return CanvasRectSpec(width: parts[0], height: parts[1], top: parts[2])
 }
 
 func parseArgs() -> Options {
     let args = CommandLine.arguments
     guard args.count >= 3 else {
-        fputs("Usage: interpolate-mov <input.mov> <output.mov> [--fps 60|48] [--quality 0.88] [--alpha-quality 0.90] [--kf 180] [--hw] [--preview out.png]\n", stderr)
+        fputs("Usage: interpolate-mov <input.mov> <output.mov> [--fps 60|48] [--quality 0.88] [--alpha-quality 0.90] [--kf 180] [--hw] [--preview out.png] [--tail-target idle.mov] [--tail-frames 12] [--tail-flip-x] [--src-rect w,h,top] [--tail-rect w,h,top]\n", stderr)
         exit(2)
     }
     var fps = 60
@@ -39,6 +57,11 @@ func parseArgs() -> Options {
     var kf = 180
     var useHW = false
     var preview: String?
+    var tailTarget: String?
+    var tailFrames = 0
+    var tailFlipX = false
+    var srcRect: CanvasRectSpec?
+    var tailRect: CanvasRectSpec?
     var i = 3
     while i < args.count {
         switch args[i] {
@@ -60,6 +83,21 @@ func parseArgs() -> Options {
         case "--preview" where i + 1 < args.count:
             preview = args[i + 1]
             i += 2
+        case "--tail-target" where i + 1 < args.count:
+            tailTarget = args[i + 1]
+            i += 2
+        case "--tail-frames" where i + 1 < args.count:
+            if let v = Int(args[i + 1]), v >= 0 { tailFrames = v }
+            i += 2
+        case "--tail-flip-x":
+            tailFlipX = true
+            i += 1
+        case "--src-rect" where i + 1 < args.count:
+            srcRect = parseRectSpec(args[i + 1])
+            i += 2
+        case "--tail-rect" where i + 1 < args.count:
+            tailRect = parseRectSpec(args[i + 1])
+            i += 2
         default:
             i += 1
         }
@@ -72,27 +110,47 @@ func parseArgs() -> Options {
         alphaQuality: alphaQuality,
         keyFrameInterval: kf,
         useHardwareEncoder: useHW,
-        previewPNG: preview
+        previewPNG: preview,
+        tailTargetPath: tailTarget,
+        tailFrames: tailFrames,
+        tailFlipX: tailFlipX,
+        srcRect: srcRect,
+        tailRect: tailRect
     )
 }
 
-func makePixelBuffer(width: Int, height: Int, templateAttributes: [String: Any]?) -> CVPixelBuffer {
+func makePixelBuffer(width: Int, height: Int, pixelFormat: OSType = kCVPixelFormatType_32BGRA, templateAttributes: [String: Any]?) -> CVPixelBuffer {
     var attrs: [String: Any] = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
         kCVPixelBufferWidthKey as String: width,
         kCVPixelBufferHeightKey as String: height,
         kCVPixelBufferIOSurfacePropertiesKey as String: [:],
         kCVPixelBufferMetalCompatibilityKey as String: true
     ]
+    var finalFmt = pixelFormat
     if let templateAttributes {
-        for (k, v) in templateAttributes where k != (kCVPixelBufferPixelFormatTypeKey as String) {
-            attrs[k] = v
+        for (k, v) in templateAttributes {
+            if k == (kCVPixelBufferPixelFormatTypeKey as String) {
+                if pixelFormat == 0 {
+                    if let num = v as? NSNumber {
+                        finalFmt = num.uint32Value
+                        attrs[k] = v
+                    } else if let arr = v as? [NSNumber], let first = arr.first {
+                        finalFmt = first.uint32Value
+                        attrs[k] = first
+                    }
+                }
+            } else {
+                attrs[k] = v
+            }
         }
     }
+    let w = (attrs[kCVPixelBufferWidthKey as String] as? Int) ?? width
+    let h = (attrs[kCVPixelBufferHeightKey as String] as? Int) ?? height
     var pb: CVPixelBuffer?
-    let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+    let status = CVPixelBufferCreate(kCFAllocatorDefault, w, h, finalFmt, attrs as CFDictionary, &pb)
     guard status == kCVReturnSuccess, let pb else {
-        fputs("Failed to allocate CVPixelBuffer (\(status))\n", stderr)
+        fputs("Failed to allocate CVPixelBuffer (fmt=\(finalFmt) \(w)x\(h) status=\(status))\n", stderr)
         exit(1)
     }
     return pb
@@ -104,8 +162,8 @@ struct RawFrame {
     let bgra: [UInt8] // tightly packed premultiplied 32BGRA
 }
 
-/// Reads all frames from a source MOV into tightly packed 32BGRA arrays.
-func readAllFrames(url: URL) throws -> (frames: [RawFrame], nominalFPS: Float) {
+/// Reads all frames (or just the first frame if `firstOnly == true`) from a source MOV into tightly packed 32BGRA arrays.
+func readFrames(url: URL, firstOnly: Bool = false) throws -> (frames: [RawFrame], nominalFPS: Float) {
     let asset = AVURLAsset(url: url)
     guard let track = asset.tracks(withMediaType: .video).first else {
         throw NSError(domain: "Interpolate", code: 1, userInfo: [NSLocalizedDescriptionKey: "No video track"])
@@ -135,89 +193,222 @@ func readAllFrames(url: URL) throws -> (frames: [RawFrame], nominalFPS: Float) {
         }
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
         frames.append(RawFrame(width: w, height: h, bgra: packed))
+        if firstOnly { break }
     }
     reader.cancelReading()
     return (frames, nominalFPS)
 }
 
+/// Maps `target` frame (drawn at `targetRect` in the 384x224 canvas) into the pixel coordinate system
+/// of a clip drawn at `srcRect` in the same 384x224 canvas (with optional horizontal flip).
+func alignFrameToClipSpace(
+    target: RawFrame,
+    targetRect: CanvasRectSpec?,
+    srcRect: CanvasRectSpec?,
+    dstWidth: Int,
+    dstHeight: Int,
+    flipX: Bool
+) -> RawFrame {
+    let canvasW = 384.0
+    let tRect = targetRect ?? CanvasRectSpec(width: 320, height: 180, top: 20)
+    let sRect = srcRect ?? tRect
+    if !flipX && target.width == dstWidth && target.height == dstHeight &&
+        abs(tRect.width - sRect.width) < 0.01 && abs(tRect.height - sRect.height) < 0.01 && abs(tRect.top - sRect.top) < 0.01 {
+        return target
+    }
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    let srcData = Data(target.bgra)
+    guard let provider = CGDataProvider(data: srcData as CFData),
+          let cg = CGImage(
+              width: target.width, height: target.height, bitsPerComponent: 8, bitsPerPixel: 32,
+              bytesPerRow: target.width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo,
+              provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+          ) else {
+        return target
+    }
+    var out = [UInt8](repeating: 0, count: dstWidth * dstHeight * 4)
+    out.withUnsafeMutableBytes { raw in
+        guard let ctx = CGContext(
+            data: raw.baseAddress,
+            width: dstWidth, height: dstHeight,
+            bitsPerComponent: 8, bytesPerRow: dstWidth * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo.rawValue
+        ) else { return }
+        ctx.clear(CGRect(x: 0, y: 0, width: dstWidth, height: dstHeight))
+        ctx.interpolationQuality = .high
+        // Canvas top-down coordinates:
+        // src frame covers x in [srcLeft, srcLeft + sRect.width], yTop in [sRect.top, sRect.top + sRect.height]
+        let srcLeft = (canvasW - sRect.width) * 0.5
+        let tgtLeft = (canvasW - tRect.width) * 0.5
+        let pxPerCanvasX = Double(dstWidth) / sRect.width
+        let pxPerCanvasY = Double(dstHeight) / sRect.height
+        let drawX = (tgtLeft - srcLeft) * pxPerCanvasX
+        let drawTop = (tRect.top - sRect.top) * pxPerCanvasY
+        let drawW = tRect.width * pxPerCanvasX
+        let drawH = tRect.height * pxPerCanvasY
+        // CGContext has origin at bottom-left, so convert top-down drawTop to bottom-left y.
+        let drawY = Double(dstHeight) - drawTop - drawH
+        if flipX {
+            ctx.translateBy(x: CGFloat(dstWidth), y: 0)
+            ctx.scaleBy(x: -1, y: 1)
+            let flippedX = Double(dstWidth) - drawX - drawW
+            ctx.draw(cg, in: CGRect(x: flippedX, y: drawY, width: drawW, height: drawH))
+        } else {
+            ctx.draw(cg, in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
+        }
+    }
+    return RawFrame(width: dstWidth, height: dstHeight, bgra: out)
+}
+
 /// Separates a premultiplied 32BGRA frame into:
-/// 1) Opaque straight-RGB buffer with 10px edge-bleed dilation into transparent pixels (zero white/black halo).
-/// 2) Opaque grayscale Alpha buffer (B=G=R=A, A=255).
-func splitIntoRGBAndAlpha(frame: RawFrame, rgbBuf: CVPixelBuffer, alphaBuf: CVPixelBuffer) {
+/// 1) `rgbBuf`: Opaque straight-RGB buffer where:
+///    - opaque interior (`a >= 180`) keeps its exact unpremultiplied color and bleeds 2px into immediate silhouette fringe;
+///    - ALL detached semi-transparent effects (`15 < a < 180`, e.g. hearts/sparks/steam) preserve their REAL RGB color;
+///    - ALL remaining transparent pixels are filled via fast O(W*H) BFS nearest-color flood-fill (ZERO gray background fill).
+/// 2) `alphaBuf`: Opaque grayscale Alpha buffer (B=G=R=A, A=255).
+/// 3) `flowBuf`: Clean premultiplied-over-black RGB buffer (rich internal texture + clean silhouette, zero background Voronoi edges)
+///    used as input to `VTOpticalFlowConfiguration` so RGB and Alpha share one pixel-locked optical flow field.
+func splitIntoPlanes(frame: RawFrame, rgbBuf: CVPixelBuffer, alphaBuf: CVPixelBuffer, flowBuf: CVPixelBuffer) {
     let w = frame.width, h = frame.height
     let n = w * h
     var straight = [UInt8](repeating: 0, count: n * 4)
-    var valid = [UInt8](repeating: 0, count: n)
+    var valid = [UInt8](repeating: 0, count: n) // 0 = empty, 2 = opaque core / 2px fringe, 1 = semi-transparent effect, 3 = BFS filled
     var alphaPlane = [UInt8](repeating: 0, count: n)
+    var flowPremul = [UInt8](repeating: 0, count: n * 4)
+
+    var coreFrontier: [Int] = []
+    coreFrontier.reserveCapacity(n / 4)
 
     for i in 0..<n {
         let off = i * 4
         let rawA = frame.bgra[off + 3]
         let a: UInt8 = rawA <= 15 ? 0 : (rawA >= 253 ? 255 : rawA)
         alphaPlane[i] = a
-        if a >= 180 {
-            let af = Float(a)
-            straight[off] = UInt8(min(255, max(0, Int((Float(frame.bgra[off]) * 255.0 / af).rounded()))))
-            straight[off + 1] = UInt8(min(255, max(0, Int((Float(frame.bgra[off + 1]) * 255.0 / af).rounded()))))
-            straight[off + 2] = UInt8(min(255, max(0, Int((Float(frame.bgra[off + 2]) * 255.0 / af).rounded()))))
+        if a == 0 {
+            flowPremul[off + 3] = 255
+        } else {
+            let ai = Int(a)
+            let b = min(ai, Int(frame.bgra[off]))
+            let g = min(ai, Int(frame.bgra[off + 1]))
+            let r = min(ai, Int(frame.bgra[off + 2]))
+            flowPremul[off] = UInt8(b)
+            flowPremul[off + 1] = UInt8(g)
+            flowPremul[off + 2] = UInt8(r)
+            flowPremul[off + 3] = 255
+            if a >= 180 {
+                let af = Float(a)
+                straight[off] = UInt8(min(255, max(0, Int((Float(b) * 255.0 / af).rounded()))))
+                straight[off + 1] = UInt8(min(255, max(0, Int((Float(g) * 255.0 / af).rounded()))))
+                straight[off + 2] = UInt8(min(255, max(0, Int((Float(r) * 255.0 / af).rounded()))))
+                straight[off + 3] = 255
+                valid[i] = 2
+                coreFrontier.append(i)
+            }
+        }
+    }
+
+    // 2px dilation of opaque core (`valid == 2`) so silhouette AA edges get clean opaque bleed color.
+    var frontier = coreFrontier
+    for _ in 0..<2 {
+        var nextFrontier: [Int] = []
+        nextFrontier.reserveCapacity(frontier.count)
+        for idx in frontier {
+            let x = idx % w
+            let y = idx / w
+            let srcOff = idx * 4
+            let sb = straight[srcOff], sg = straight[srcOff + 1], sr = straight[srcOff + 2]
+            @inline(__always) func push(_ nIdx: Int) {
+                if valid[nIdx] == 0 {
+                    valid[nIdx] = 2
+                    let o = nIdx * 4
+                    straight[o] = sb; straight[o + 1] = sg; straight[o + 2] = sr; straight[o + 3] = 255
+                    nextFrontier.append(nIdx)
+                }
+            }
+            if x > 0 { push(idx - 1) }
+            if x + 1 < w { push(idx + 1) }
+            if y > 0 { push(idx - w) }
+            if y + 1 < h { push(idx + w) }
+        }
+        frontier = nextFrontier
+        if frontier.isEmpty { break }
+    }
+
+    // Preserve REAL unpremultiplied RGB for all remaining semi-transparent effects (15 < a < 180).
+    var bfsQueue: [Int] = []
+    bfsQueue.reserveCapacity(n)
+    for i in 0..<n {
+        if valid[i] == 0 && alphaPlane[i] > 15 {
+            let off = i * 4
+            let a = Float(alphaPlane[i])
+            let b = min(Int(alphaPlane[i]), Int(frame.bgra[off]))
+            let g = min(Int(alphaPlane[i]), Int(frame.bgra[off + 1]))
+            let r = min(Int(alphaPlane[i]), Int(frame.bgra[off + 2]))
+            straight[off] = UInt8(min(255, max(0, Int((Float(b) * 255.0 / a).rounded()))))
+            straight[off + 1] = UInt8(min(255, max(0, Int((Float(g) * 255.0 / a).rounded()))))
+            straight[off + 2] = UInt8(min(255, max(0, Int((Float(r) * 255.0 / a).rounded()))))
             straight[off + 3] = 255
             valid[i] = 1
         }
-    }
-
-    var nextStraight = straight
-    var nextValid = valid
-    for _ in 0..<10 {
-        var changed = false
-        for y in 0..<h {
-            let row = y * w
-            for x in 0..<w {
-                let idx = row + x
-                if valid[idx] != 0 { continue }
-                var sumB = 0, sumG = 0, sumR = 0, count = 0
-                if x > 0 && valid[idx - 1] != 0 {
-                    let o = (idx - 1) * 4; sumB += Int(straight[o]); sumG += Int(straight[o + 1]); sumR += Int(straight[o + 2]); count += 1
-                }
-                if x + 1 < w && valid[idx + 1] != 0 {
-                    let o = (idx + 1) * 4; sumB += Int(straight[o]); sumG += Int(straight[o + 1]); sumR += Int(straight[o + 2]); count += 1
-                }
-                if y > 0 && valid[idx - w] != 0 {
-                    let o = (idx - w) * 4; sumB += Int(straight[o]); sumG += Int(straight[o + 1]); sumR += Int(straight[o + 2]); count += 1
-                }
-                if y + 1 < h && valid[idx + w] != 0 {
-                    let o = (idx + w) * 4; sumB += Int(straight[o]); sumG += Int(straight[o + 1]); sumR += Int(straight[o + 2]); count += 1
-                }
-                if count > 0 {
-                    let o = idx * 4
-                    nextStraight[o] = UInt8(sumB / count)
-                    nextStraight[o + 1] = UInt8(sumG / count)
-                    nextStraight[o + 2] = UInt8(sumR / count)
-                    nextStraight[o + 3] = 255
-                    nextValid[idx] = 1
-                    changed = true
-                }
+        if valid[i] != 0 {
+            // Only boundary pixels need to seed the BFS.
+            let x = i % w, y = i / w
+            let hasEmptyNeighbor = (x > 0 && valid[i - 1] == 0) ||
+                                   (x + 1 < w && valid[i + 1] == 0) ||
+                                   (y > 0 && valid[i - w] == 0) ||
+                                   (y + 1 < h && valid[i + w] == 0)
+            if hasEmptyNeighbor {
+                bfsQueue.append(i)
             }
         }
-        straight = nextStraight
-        valid = nextValid
-        if !changed { break }
     }
 
-    for i in 0..<n where valid[i] == 0 {
-        let o = i * 4
-        straight[o] = 128; straight[o + 1] = 110; straight[o + 2] = 96; straight[o + 3] = 255
+    // O(W*H) BFS nearest-color flood-fill across all remaining transparent pixels (zero gray fill).
+    var head = 0
+    while head < bfsQueue.count {
+        let idx = bfsQueue[head]
+        head += 1
+        let x = idx % w
+        let y = idx / w
+        let srcOff = idx * 4
+        let sb = straight[srcOff], sg = straight[srcOff + 1], sr = straight[srcOff + 2]
+        @inline(__always) func spread(_ nIdx: Int) {
+            if valid[nIdx] == 0 {
+                valid[nIdx] = 3
+                let o = nIdx * 4
+                straight[o] = sb; straight[o + 1] = sg; straight[o + 2] = sr; straight[o + 3] = 255
+                bfsQueue.append(nIdx)
+            }
+        }
+        if x > 0 { spread(idx - 1) }
+        if x + 1 < w { spread(idx + 1) }
+        if y > 0 { spread(idx - w) }
+        if y + 1 < h { spread(idx + w) }
     }
-
-    CVPixelBufferLockBaseAddress(rgbBuf, [])
-    let rgbBPR = CVPixelBufferGetBytesPerRow(rgbBuf)
-    let rgbBase = CVPixelBufferGetBaseAddress(rgbBuf)!
-    straight.withUnsafeBytes { src in
-        let sb = src.baseAddress!
-        for y in 0..<h {
-            memcpy(rgbBase.advanced(by: y * rgbBPR), sb.advanced(by: y * w * 4), w * 4)
+    // Completely empty frame fallback
+    if bfsQueue.isEmpty {
+        for i in 0..<n where valid[i] == 0 {
+            let o = i * 4
+            straight[o] = 0; straight[o + 1] = 0; straight[o + 2] = 0; straight[o + 3] = 255
         }
     }
-    CVPixelBufferUnlockBaseAddress(rgbBuf, [])
+
+    func copyPacked(_ src: [UInt8], into buf: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(buf, [])
+        defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+        let bpr = CVPixelBufferGetBytesPerRow(buf)
+        let dst = CVPixelBufferGetBaseAddress(buf)!
+        src.withUnsafeBytes { raw in
+            let sb = raw.baseAddress!
+            for y in 0..<h {
+                memcpy(dst.advanced(by: y * bpr), sb.advanced(by: y * w * 4), w * 4)
+            }
+        }
+    }
+
+    copyPacked(straight, into: rgbBuf)
+    copyPacked(flowPremul, into: flowBuf)
 
     CVPixelBufferLockBaseAddress(alphaBuf, [])
     let aBPR = CVPixelBufferGetBytesPerRow(alphaBuf)
@@ -234,13 +425,128 @@ func splitIntoRGBAndAlpha(frame: RawFrame, rgbBuf: CVPixelBuffer, alphaBuf: CVPi
     CVPixelBufferUnlockBaseAddress(alphaBuf, [])
 }
 
+/// Counts pixels that differ meaningfully between two raw frames.
+func countChangedPixels(_ a: RawFrame, _ b: RawFrame) -> Int {
+    let n = a.width * a.height
+    var changed = 0
+    for i in 0..<n {
+        let o = i * 4
+        let aa = Int(a.bgra[o + 3]), ba = Int(b.bgra[o + 3])
+        if abs(aa - ba) > 12 {
+            changed += 1
+        } else if aa > 15 && ba > 15 {
+            if abs(Int(a.bgra[o]) - Int(b.bgra[o])) > 14 ||
+               abs(Int(a.bgra[o + 1]) - Int(b.bgra[o + 1])) > 14 ||
+               abs(Int(a.bgra[o + 2]) - Int(b.bgra[o + 2])) > 14 {
+                changed += 1
+            }
+        }
+    }
+    return changed
+}
+
+/// Builds a dilated boolean envelope (separable horizontal + vertical 1D sweep, O(W*H)) of pixels
+/// where either `curr` or `next` has `alpha > 15`, padded by `radius` pixels.
+func buildDilatedUnionMask(curr: RawFrame, next: RawFrame, radius: Int) -> (mask: [UInt8], maxArea: Int) {
+    let w = curr.width, h = curr.height
+    let n = w * h
+    var union = [UInt8](repeating: 0, count: n)
+    var currArea = 0, nextArea = 0
+    for i in 0..<n {
+        let ca = curr.bgra[i * 4 + 3] > 15
+        let na = next.bgra[i * 4 + 3] > 15
+        if ca { currArea += 1 }
+        if na { nextArea += 1 }
+        if ca || na { union[i] = 1 }
+    }
+    // Horizontal dilation via running window sum
+    var horiz = [UInt8](repeating: 0, count: n)
+    for y in 0..<h {
+        let row = y * w
+        var count = 0
+        let initEnd = min(w - 1, radius)
+        for x in 0...initEnd { count += Int(union[row + x]) }
+        for x in 0..<w {
+            if count > 0 { horiz[row + x] = 1 }
+            let outX = x - radius
+            if outX >= 0 { count -= Int(union[row + outX]) }
+            let inX = x + radius + 1
+            if inX < w { count += Int(union[row + inX]) }
+        }
+    }
+    // Vertical dilation via running window sum
+    var out = [UInt8](repeating: 0, count: n)
+    for x in 0..<w {
+        var count = 0
+        let initEnd = min(h - 1, radius)
+        for y in 0...initEnd { count += Int(horiz[y * w + x]) }
+        for y in 0..<h {
+            if count > 0 { out[y * w + x] = 1 }
+            let outY = y - radius
+            if outY >= 0 { count -= Int(horiz[outY * w + x]) }
+            let inY = y + radius + 1
+            if inY < h { count += Int(horiz[inY * w + x]) }
+        }
+    }
+    return (out, max(currArea, nextArea))
+}
+
+/// Writes a clean premultiplied linear blend `(1 - phase) * curr + phase * next` into `outBuf`.
+func writeLinearBlend(curr: RawFrame, next: RawFrame, phase: Float, outBuf: CVPixelBuffer) {
+    CVPixelBufferLockBaseAddress(outBuf, [])
+    defer { CVPixelBufferUnlockBaseAddress(outBuf, []) }
+    let w = curr.width, h = curr.height
+    let outBPR = CVPixelBufferGetBytesPerRow(outBuf)
+    let outBase = CVPixelBufferGetBaseAddress(outBuf)!.assumingMemoryBound(to: UInt8.self)
+    let t = max(0, min(1, phase))
+    let inv = 1.0 - t
+    for y in 0..<h {
+        let oRow = outBase.advanced(by: y * outBPR)
+        let rowOff = y * w * 4
+        for x in 0..<w {
+            let s = rowOff + x * 4
+            let d = x * 4
+            let ca = Float(curr.bgra[s + 3] <= 15 ? 0 : (curr.bgra[s + 3] >= 253 ? 255 : curr.bgra[s + 3]))
+            let na = Float(next.bgra[s + 3] <= 15 ? 0 : (next.bgra[s + 3] >= 253 ? 255 : next.bgra[s + 3]))
+            let a = Int((inv * ca + t * na).rounded())
+            if a <= 15 {
+                oRow[d] = 0; oRow[d + 1] = 0; oRow[d + 2] = 0; oRow[d + 3] = 0
+            } else {
+                let cb = ca > 0 ? min(ca, Float(curr.bgra[s])) : 0
+                let cg = ca > 0 ? min(ca, Float(curr.bgra[s + 1])) : 0
+                let cr = ca > 0 ? min(ca, Float(curr.bgra[s + 2])) : 0
+                let nb = na > 0 ? min(na, Float(next.bgra[s])) : 0
+                let ng = na > 0 ? min(na, Float(next.bgra[s + 1])) : 0
+                let nr = na > 0 ? min(na, Float(next.bgra[s + 2])) : 0
+                let outA = a >= 253 ? 255 : a
+                let b = Int((inv * cb + t * nb).rounded())
+                let g = Int((inv * cg + t * ng).rounded())
+                let r = Int((inv * cr + t * nr).rounded())
+                oRow[d] = UInt8(min(outA, max(0, b)))
+                oRow[d + 1] = UInt8(min(outA, max(0, g)))
+                oRow[d + 2] = UInt8(min(outA, max(0, r)))
+                oRow[d + 3] = UInt8(outA)
+            }
+        }
+    }
+}
+
 /// Recombines interpolated straight-RGB and grayscale-Alpha CVPixelBuffers into a clean premultiplied 32BGRA buffer.
-func combineRGBAndAlpha(rgbBuf: CVPixelBuffer, alphaBuf: CVPixelBuffer, outBuf: CVPixelBuffer) {
+/// Returns `false` (and writes linear fallback) if the interpolated alpha diverges outside the motion envelope.
+@discardableResult
+func combineRGBAndAlphaSafe(
+    rgbBuf: CVPixelBuffer,
+    alphaBuf: CVPixelBuffer,
+    curr: RawFrame,
+    next: RawFrame,
+    phase: Float,
+    unionMask: [UInt8],
+    maxRefArea: Int,
+    outBuf: CVPixelBuffer
+) -> Bool {
     CVPixelBufferLockBaseAddress(rgbBuf, .readOnly)
     CVPixelBufferLockBaseAddress(alphaBuf, .readOnly)
-    CVPixelBufferLockBaseAddress(outBuf, [])
     defer {
-        CVPixelBufferUnlockBaseAddress(outBuf, [])
         CVPixelBufferUnlockBaseAddress(alphaBuf, .readOnly)
         CVPixelBufferUnlockBaseAddress(rgbBuf, .readOnly)
     }
@@ -248,18 +554,47 @@ func combineRGBAndAlpha(rgbBuf: CVPixelBuffer, alphaBuf: CVPixelBuffer, outBuf: 
     let h = CVPixelBufferGetHeight(outBuf)
     let rgbBPR = CVPixelBufferGetBytesPerRow(rgbBuf)
     let aBPR = CVPixelBufferGetBytesPerRow(alphaBuf)
-    let outBPR = CVPixelBufferGetBytesPerRow(outBuf)
     let rgbBase = CVPixelBufferGetBaseAddress(rgbBuf)!.assumingMemoryBound(to: UInt8.self)
     let aBase = CVPixelBufferGetBaseAddress(alphaBuf)!.assumingMemoryBound(to: UInt8.self)
+
+    // Safety check: detect any optical-flow explosion outside the dilated union envelope.
+    var outOfEnvelope = 0
+    var interpArea = 0
+    for y in 0..<h {
+        let aRow = aBase.advanced(by: y * aBPR)
+        let mRow = y * w
+        for x in 0..<w {
+            let o = x * 4
+            let rawA = (Int(aRow[o]) + Int(aRow[o + 1]) + Int(aRow[o + 2])) / 3
+            if rawA > 20 {
+                interpArea += 1
+                if unionMask[mRow + x] == 0 {
+                    outOfEnvelope += 1
+                }
+            }
+        }
+    }
+    if outOfEnvelope > 150 || interpArea > Int(Double(maxRefArea) * 1.25) + 600 {
+        writeLinearBlend(curr: curr, next: next, phase: phase, outBuf: outBuf)
+        return false
+    }
+
+    CVPixelBufferLockBaseAddress(outBuf, [])
+    defer { CVPixelBufferUnlockBaseAddress(outBuf, []) }
+    let outBPR = CVPixelBufferGetBytesPerRow(outBuf)
     let outBase = CVPixelBufferGetBaseAddress(outBuf)!.assumingMemoryBound(to: UInt8.self)
 
     for y in 0..<h {
         let rRow = rgbBase.advanced(by: y * rgbBPR)
         let aRow = aBase.advanced(by: y * aBPR)
         let oRow = outBase.advanced(by: y * outBPR)
+        let mRow = y * w
         for x in 0..<w {
             let o = x * 4
-            let rawA = (Int(aRow[o]) + Int(aRow[o + 1]) + Int(aRow[o + 2])) / 3
+            var rawA = (Int(aRow[o]) + Int(aRow[o + 1]) + Int(aRow[o + 2])) / 3
+            if unionMask[mRow + x] == 0 && rawA < 48 {
+                rawA = 0
+            }
             if rawA <= 15 {
                 oRow[o] = 0; oRow[o + 1] = 0; oRow[o + 2] = 0; oRow[o + 3] = 0
             } else if rawA >= 253 {
@@ -275,6 +610,7 @@ func combineRGBAndAlpha(rgbBuf: CVPixelBuffer, alphaBuf: CVPixelBuffer, outBuf: 
             }
         }
     }
+    return true
 }
 
 /// Copies a clean premultiplied original frame directly into an output CVPixelBuffer.
@@ -333,7 +669,7 @@ func savePreviewStrip(frames: [(label: String, image: CGImage)], to path: String
         space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     ) else { return }
-    ctx.setFillColor(CGColor(srgbRed: 0.10, green: 0.14, blue: 0.20, alpha: 1))
+    ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1))
     ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
     for (i, entry) in frames.enumerated() {
         let x = pad + i * (tileW + pad)
@@ -349,7 +685,7 @@ func savePreviewStrip(frames: [(label: String, image: CGImage)], to path: String
     }
 }
 
-func runSyncProcess(processor: VTFrameProcessor, params: VTFrameRateConversionParameters) throws {
+func runSyncProcess(processor: VTFrameProcessor, params: any VTFrameProcessorParameters) throws {
     let sem = DispatchSemaphore(value: 0)
     var outErr: Error?
     processor.process(parameters: params) { _, err in
@@ -486,7 +822,7 @@ func main() throws {
     let startWall = Date()
     let srcSize = (try? FileManager.default.attributesOfItem(atPath: inURL.path)[.size] as? Int) ?? 0
 
-    let (sourceFrames, nominalFPS) = try readAllFrames(url: inURL)
+    let (sourceFrames, nominalFPS) = try readFrames(url: inURL)
     guard sourceFrames.count >= 2 else {
         throw NSError(domain: "Interpolate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Need at least 2 frames"])
     }
@@ -495,22 +831,29 @@ func main() throws {
         fputs("Warning: \(inURL.lastPathComponent) nominalFPS=\(nominalFPS) (expected ~24fps)\n", stderr)
     }
 
-    guard let rgbCfg = VTFrameRateConversionConfiguration(
-        frameWidth: w, frameHeight: h, usePrecomputedFlow: false,
+    guard let flowCfg = VTOpticalFlowConfiguration(
+        frameWidth: w, frameHeight: h,
+        qualityPrioritization: .quality, revision: .revision1
+    ),
+    let rgbCfg = VTFrameRateConversionConfiguration(
+        frameWidth: w, frameHeight: h, usePrecomputedFlow: true,
         qualityPrioritization: .quality, revision: .revision1
     ),
     let alphaCfg = VTFrameRateConversionConfiguration(
-        frameWidth: w, frameHeight: h, usePrecomputedFlow: false,
+        frameWidth: w, frameHeight: h, usePrecomputedFlow: true,
         qualityPrioritization: .quality, revision: .revision1
     ) else {
-        throw NSError(domain: "Interpolate", code: 4, userInfo: [NSLocalizedDescriptionKey: "VTFrameRateConversionConfiguration init failed"])
+        throw NSError(domain: "Interpolate", code: 4, userInfo: [NSLocalizedDescriptionKey: "VTFrameProcessor configuration init failed"])
     }
 
+    let flowProc = VTFrameProcessor()
     let rgbProc = VTFrameProcessor()
     let alphaProc = VTFrameProcessor()
+    try flowProc.startSession(configuration: flowCfg)
     try rgbProc.startSession(configuration: rgbCfg)
     try alphaProc.startSession(configuration: alphaCfg)
     defer {
+        flowProc.endSession()
         rgbProc.endSession()
         alphaProc.endSession()
     }
@@ -532,21 +875,33 @@ func main() throws {
 
     let srcAttrs = rgbCfg.sourcePixelBufferAttributes
     let dstAttrs = rgbCfg.destinationPixelBufferAttributes
+    let flowSrcAttrs = flowCfg.sourcePixelBufferAttributes
+    let flowDstAttrs = flowCfg.destinationPixelBufferAttributes
 
     var currRGB = makePixelBuffer(width: w, height: h, templateAttributes: srcAttrs)
     var nextRGB = makePixelBuffer(width: w, height: h, templateAttributes: srcAttrs)
     var currAlpha = makePixelBuffer(width: w, height: h, templateAttributes: srcAttrs)
     var nextAlpha = makePixelBuffer(width: w, height: h, templateAttributes: srcAttrs)
+    var currFlowIn = makePixelBuffer(width: w, height: h, templateAttributes: flowSrcAttrs)
+    var nextFlowIn = makePixelBuffer(width: w, height: h, templateAttributes: flowSrcAttrs)
+    let fwdFlowBuf = makePixelBuffer(width: w, height: h, pixelFormat: 0, templateAttributes: flowDstAttrs)
+    let bwdFlowBuf = makePixelBuffer(width: w, height: h, pixelFormat: 0, templateAttributes: flowDstAttrs)
+    guard let opticalFlow = VTFrameProcessorOpticalFlow(forwardFlow: fwdFlowBuf, backwardFlow: bwdFlowBuf) else {
+        throw NSError(domain: "Interpolate", code: 9, userInfo: [NSLocalizedDescriptionKey: "VTFrameProcessorOpticalFlow init failed"])
+    }
+
     let dstRGB0 = makePixelBuffer(width: w, height: h, templateAttributes: dstAttrs)
     let dstRGB1 = makePixelBuffer(width: w, height: h, templateAttributes: dstAttrs)
     let dstAlpha0 = makePixelBuffer(width: w, height: h, templateAttributes: dstAttrs)
     let dstAlpha1 = makePixelBuffer(width: w, height: h, templateAttributes: dstAttrs)
 
-    splitIntoRGBAndAlpha(frame: sourceFrames[0], rgbBuf: currRGB, alphaBuf: currAlpha)
+    splitIntoPlanes(frame: sourceFrames[0], rgbBuf: currRGB, alphaBuf: currAlpha, flowBuf: currFlowIn)
 
     var outIndex: Int64 = 0
+    var fallbackCount = 0
+    var staticBypassCount = 0
     var previewCaptures: [(label: String, image: CGImage)] = []
-    let previewSourceIdx = min(sourceFrames.count - 2, 64)
+    let previewSourceIdx = min(sourceFrames.count - 2, 178) // near f445 where old script exploded on 写代码
 
     func emitFrame(_ pb: CVPixelBuffer) throws {
         let pts = CMTime(value: outIndex, timescale: Int32(opts.targetFPS))
@@ -555,7 +910,9 @@ func main() throws {
     }
 
     for i in 0..<(sourceFrames.count - 1) {
-        splitIntoRGBAndAlpha(frame: sourceFrames[i + 1], rgbBuf: nextRGB, alphaBuf: nextAlpha)
+        let currFrame = sourceFrames[i]
+        let nextFrame = sourceFrames[i + 1]
+        splitIntoPlanes(frame: nextFrame, rgbBuf: nextRGB, alphaBuf: nextAlpha, flowBuf: nextFlowIn)
 
         let phases: [Float]
         let emitSourceBefore: Bool
@@ -574,58 +931,88 @@ func main() throws {
 
         if emitSourceBefore {
             let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
-            writeOriginalClean(frame: sourceFrames[i], outBuf: outPB)
+            writeOriginalClean(frame: currFrame, outBuf: outPB)
             if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
                 previewCaptures.append(("orig_\(i)", cg))
             }
             try emitFrame(outPB)
         }
 
-        let srcPTS = CMTime(value: Int64(i), timescale: 24)
-        let nextPTS = CMTime(value: Int64(i + 1), timescale: 24)
-        let rgbDstFrames = phases.enumerated().map { idx, p in
-            VTFrameProcessorFrame(buffer: idx == 0 ? dstRGB0 : dstRGB1, presentationTimeStamp: CMTime(value: Int64(i * 10 + Int((p * 10).rounded())), timescale: 240))!
-        }
-        let alphaDstFrames = phases.enumerated().map { idx, p in
-            VTFrameProcessorFrame(buffer: idx == 0 ? dstAlpha0 : dstAlpha1, presentationTimeStamp: CMTime(value: Int64(i * 10 + Int((p * 10).rounded())), timescale: 240))!
-        }
-
-        let rgbParams = VTFrameRateConversionParameters(
-            sourceFrame: VTFrameProcessorFrame(buffer: currRGB, presentationTimeStamp: srcPTS)!,
-            nextFrame: VTFrameProcessorFrame(buffer: nextRGB, presentationTimeStamp: nextPTS)!,
-            opticalFlow: nil,
-            interpolationPhase: phases,
-            submissionMode: .sequential,
-            destinationFrames: rgbDstFrames
-        )!
-        let alphaParams = VTFrameRateConversionParameters(
-            sourceFrame: VTFrameProcessorFrame(buffer: currAlpha, presentationTimeStamp: srcPTS)!,
-            nextFrame: VTFrameProcessorFrame(buffer: nextAlpha, presentationTimeStamp: nextPTS)!,
-            opticalFlow: nil,
-            interpolationPhase: phases,
-            submissionMode: .sequential,
-            destinationFrames: alphaDstFrames
-        )!
-
-        try runSyncProcess(processor: rgbProc, params: rgbParams)
-        try runSyncProcess(processor: alphaProc, params: alphaParams)
-
-        for idx in 0..<phases.count {
-            let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
-            combineRGBAndAlpha(
-                rgbBuf: idx == 0 ? dstRGB0 : dstRGB1,
-                alphaBuf: idx == 0 ? dstAlpha0 : dstAlpha1,
-                outBuf: outPB
-            )
-            if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
-                previewCaptures.append(("interp_\(phases[idx])", cg))
+        if countChangedPixels(currFrame, nextFrame) < 20 {
+            staticBypassCount += phases.count
+            for p in phases {
+                let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
+                writeLinearBlend(curr: currFrame, next: nextFrame, phase: p, outBuf: outPB)
+                if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
+                    previewCaptures.append(("static_\(p)", cg))
+                }
+                try emitFrame(outPB)
             }
-            try emitFrame(outPB)
+        } else {
+            let srcPTS = CMTime(value: Int64(i), timescale: 24)
+            let nextPTS = CMTime(value: Int64(i + 1), timescale: 24)
+
+            // 1) Compute ONE optical flow field from textured premultiplied RGB (`submissionMode: .random` prevents drift).
+            let flowParams = VTOpticalFlowParameters(
+                sourceFrame: VTFrameProcessorFrame(buffer: currFlowIn, presentationTimeStamp: srcPTS)!,
+                nextFrame: VTFrameProcessorFrame(buffer: nextFlowIn, presentationTimeStamp: nextPTS)!,
+                submissionMode: .random,
+                destinationOpticalFlow: opticalFlow
+            )!
+            try runSyncProcess(processor: flowProc, params: flowParams)
+
+            // 2) Warp both BFS-dilated straight-RGB and grayscale Alpha with the EXACT SAME optical flow.
+            let rgbDstFrames = phases.enumerated().map { idx, p in
+                VTFrameProcessorFrame(buffer: idx == 0 ? dstRGB0 : dstRGB1, presentationTimeStamp: CMTime(value: Int64(i * 10 + Int((p * 10).rounded())), timescale: 240))!
+            }
+            let alphaDstFrames = phases.enumerated().map { idx, p in
+                VTFrameProcessorFrame(buffer: idx == 0 ? dstAlpha0 : dstAlpha1, presentationTimeStamp: CMTime(value: Int64(i * 10 + Int((p * 10).rounded())), timescale: 240))!
+            }
+
+            let rgbParams = VTFrameRateConversionParameters(
+                sourceFrame: VTFrameProcessorFrame(buffer: currRGB, presentationTimeStamp: srcPTS)!,
+                nextFrame: VTFrameProcessorFrame(buffer: nextRGB, presentationTimeStamp: nextPTS)!,
+                opticalFlow: opticalFlow,
+                interpolationPhase: phases,
+                submissionMode: .random,
+                destinationFrames: rgbDstFrames
+            )!
+            let alphaParams = VTFrameRateConversionParameters(
+                sourceFrame: VTFrameProcessorFrame(buffer: currAlpha, presentationTimeStamp: srcPTS)!,
+                nextFrame: VTFrameProcessorFrame(buffer: nextAlpha, presentationTimeStamp: nextPTS)!,
+                opticalFlow: opticalFlow,
+                interpolationPhase: phases,
+                submissionMode: .random,
+                destinationFrames: alphaDstFrames
+            )!
+
+            try runSyncProcess(processor: rgbProc, params: rgbParams)
+            try runSyncProcess(processor: alphaProc, params: alphaParams)
+
+            let (unionMask, maxRefArea) = buildDilatedUnionMask(curr: currFrame, next: nextFrame, radius: 24)
+            for idx in 0..<phases.count {
+                let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
+                let ok = combineRGBAndAlphaSafe(
+                    rgbBuf: idx == 0 ? dstRGB0 : dstRGB1,
+                    alphaBuf: idx == 0 ? dstAlpha0 : dstAlpha1,
+                    curr: currFrame,
+                    next: nextFrame,
+                    phase: phases[idx],
+                    unionMask: unionMask,
+                    maxRefArea: maxRefArea,
+                    outBuf: outPB
+                )
+                if !ok { fallbackCount += 1 }
+                if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
+                    previewCaptures.append(("interp_\(phases[idx])", cg))
+                }
+                try emitFrame(outPB)
+            }
         }
 
         if opts.previewPNG != nil && i == previewSourceIdx {
             let nextPreviewPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
-            writeOriginalClean(frame: sourceFrames[i + 1], outBuf: nextPreviewPB)
+            writeOriginalClean(frame: nextFrame, outBuf: nextPreviewPB)
             if let cg = makeCGImage(from: nextPreviewPB) {
                 previewCaptures.append(("orig_\(i + 1)", cg))
             }
@@ -633,11 +1020,45 @@ func main() throws {
 
         swap(&currRGB, &nextRGB)
         swap(&currAlpha, &nextAlpha)
+        swap(&currFlowIn, &nextFlowIn)
     }
 
+    // Emit the clip's own final original frame.
+    let finalFrame = sourceFrames.last!
     let finalPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
-    writeOriginalClean(frame: sourceFrames.last!, outBuf: finalPB)
+    writeOriginalClean(frame: finalFrame, outBuf: finalPB)
     try emitFrame(finalPB)
+
+    // Optional smooth return-to-idle tail: smoothstep premultiplied dissolve from `finalFrame`
+    // to canvas-aligned `tailTarget[0]` (exact colors, zero optical-flow distortion on large pose turns,
+    // and 100% solid alpha where silhouettes overlap).
+    if let tailPath = opts.tailTargetPath, opts.tailFrames > 0 {
+        let (targetFrames, _) = try readFrames(url: URL(fileURLWithPath: tailPath), firstOnly: true)
+        if let rawTarget = targetFrames.first {
+            let alignedTarget = alignFrameToClipSpace(
+                target: rawTarget,
+                targetRect: opts.tailRect,
+                srcRect: opts.srcRect,
+                dstWidth: w,
+                dstHeight: h,
+                flipX: opts.tailFlipX
+            )
+            // Only emit transition tail when the ending differs noticeably from idle[0].
+            if countChangedPixels(finalFrame, alignedTarget) >= 20 {
+                let nTail = opts.tailFrames
+                for step in 1..<nTail {
+                    let u = Float(step) / Float(nTail)
+                    let eased = u * u * (3.0 - 2.0 * u)
+                    let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
+                    writeLinearBlend(curr: finalFrame, next: alignedTarget, phase: eased, outBuf: outPB)
+                    try emitFrame(outPB)
+                }
+                let endPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
+                writeOriginalClean(frame: alignedTarget, outBuf: endPB)
+                try emitFrame(endPB)
+            }
+        }
+    }
 
     let encodedFrames = try movieWriter.finish()
     guard encodedFrames == outIndex else {
@@ -656,9 +1077,9 @@ func main() throws {
 
     let elapsed = Date().timeIntervalSince(startWall)
     let outSize = (try? FileManager.default.attributesOfItem(atPath: outURL.path)[.size] as? Int) ?? 0
-    print(String(format: "RESULT|%@|%d|%lld|%d|%d|%.2f",
+    print(String(format: "RESULT|%@|%d|%lld|%d|%d|%.2f|fb=%d|st=%d",
                  inURL.deletingPathExtension().lastPathComponent,
-                 sourceFrames.count, encodedFrames, srcSize, outSize, elapsed))
+                 sourceFrames.count, encodedFrames, srcSize, outSize, elapsed, fallbackCount, staticBypassCount))
 }
 
 try main()
