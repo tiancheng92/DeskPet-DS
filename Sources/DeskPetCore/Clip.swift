@@ -621,7 +621,9 @@ private final class AsyncLookaheadDecoder<Frame: AnyObject & Sendable>: @uncheck
         return (loaded, first)
     }
 
-    private func decodeOnQueue(_ index: Int) -> Frame? {
+    /// Decodes `index`. Samples the sequential reader passes on the way that are still inside the lookahead window
+    /// are kept too (`wanted` / `stash`), so a stride change never forces a backward reopen for frames just decoded.
+    private func decodeOnQueue(_ index: Int, wanted: ((Int) -> Bool)? = nil, stash: ((Int, Frame) -> Void)? = nil) -> Frame? {
         if output == nil || PlaybackLookahead.needsReopen(lastDecoded: lastSample, target: index) {
             closeReader()
             guard let (loaded, videoTrack) = ensureTrack(),
@@ -638,7 +640,12 @@ private final class AsyncLookaheadDecoder<Frame: AnyObject & Sendable>: @uncheck
         while let sampleBuffer = output?.copyNextSampleBuffer() {
             let decoded = Int((sampleBuffer.presentationTimeStamp.seconds * Double(fps)).rounded())
             lastSample = decoded
-            guard decoded >= index else { continue }
+            guard decoded >= index else {
+                if let wanted, let stash, wanted(decoded), let pb = sampleBuffer.imageBuffer, let frame = convert(pb, decoded) {
+                    stash(decoded, frame)
+                }
+                continue
+            }
             guard let pb = sampleBuffer.imageBuffer else { return nil }
             return convert(pb, index)
         }
@@ -657,7 +664,19 @@ private final class AsyncLookaheadDecoder<Frame: AnyObject & Sendable>: @uncheck
                 return (next, state.generation)
             }
             guard let job else { return }
-            let frame = decodeOnQueue(job.index)
+            let frame = decodeOnQueue(job.index, wanted: { [rules] sample in
+                self.lock.withLock { state in
+                    state.generation == job.generation && state.buffer[sample] == nil
+                        && state.buffer.count < 2 * PlaybackLookahead.count
+                        && rules.isAhead(sample, of: state.anchor, stride: state.stride)
+                }
+            }, stash: { [rules] sample, decoded in
+                self.lock.withLock { state in
+                    if state.generation == job.generation, rules.isAhead(sample, of: state.anchor, stride: state.stride) {
+                        state.buffer[sample] = decoded
+                    }
+                }
+            })
             let proceed = lock.withLock { state -> Bool in
                 // A newer generation owns `scheduled` (and may already have its own fill queued).
                 guard state.generation == job.generation else { return false }
@@ -717,10 +736,12 @@ final class Clip {
     private var lastFrameData: DecodedFrame?
     private var spriteStride = 1
     private var lastSpriteRequest: Int?
+    private var lastSpriteRawStride: Int?
     private var lastMetalSample = -1
     private var lastMetalBuffer: MetalFrameBuffer?
     private var lastMetalRequest: Int?
     private var metalStride = 1
+    private var lastMetalRawStride: Int?
     private var metalMissSince: TimeInterval?
     private var metalExitPrimed = false
     private var metalCache: [Int: MetalFrameBuffer] = [:]
@@ -839,6 +860,8 @@ final class Clip {
         lastSpriteRequest = nil
         metalStride = 1
         spriteStride = 1
+        lastMetalRawStride = nil
+        lastSpriteRawStride = nil
         metalMissSince = nil
         metalExitPrimed = false
     }
@@ -930,7 +953,9 @@ final class Clip {
     /// Only if the decoder delivers nothing for `streamWatchdog` seconds does it fall back to a synchronous decode.
     func metalFrame(sample index: Int) -> MetalFrame? {
         if lastMetalSample == index, lastMetalBuffer != nil, let frame = lastMetalFrame { return frame }
-        metalStride = lookahead.stride(previous: lastMetalRequest, current: index, estimate: metalStride)
+        let rawMetalStride = lookahead.stride(previous: lastMetalRequest, current: index, estimate: metalStride)
+        metalStride = PlaybackLookahead.settledStride(raw: rawMetalStride, previousRaw: lastMetalRawStride, current: metalStride)
+        lastMetalRawStride = rawMetalStride
         lastMetalRequest = index
         if let cached = metalCache[index] {
             if !metalExitPrimed, let exit = cachedRangeExit {
@@ -1054,7 +1079,9 @@ final class Clip {
 
     /// Tracks the SpriteKit playback stride so the CPU lookahead prefetches the samples that will be requested.
     private func noteSpriteRequest(_ sample: Int) {
-        spriteStride = lookahead.stride(previous: lastSpriteRequest, current: sample, estimate: spriteStride)
+        let rawSpriteStride = lookahead.stride(previous: lastSpriteRequest, current: sample, estimate: spriteStride)
+        spriteStride = PlaybackLookahead.settledStride(raw: rawSpriteStride, previousRaw: lastSpriteRawStride, current: spriteStride)
+        lastSpriteRawStride = rawSpriteStride
         lastSpriteRequest = sample
     }
 

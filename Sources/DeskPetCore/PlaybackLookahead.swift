@@ -41,6 +41,15 @@ struct PlaybackLookahead: Equatable, Sendable {
         return (1...Self.maxStride).contains(delta) ? delta : fallback
     }
 
+    /// Debounced stride: shrinking takes effect at once, growing only once two consecutive raw strides agree.
+    /// A single late display-link tick (one 2-sample step in steady 1-sample playback) must not re-plan the
+    /// lookahead around every other sample — the reader would skip the odd samples and then have to reopen at a
+    /// keyframe (up to 180 decodes) as soon as playback asks for them.
+    static func settledStride(raw: Int, previousRaw: Int?, current: Int) -> Int {
+        if raw <= current { return raw }
+        return raw == previousRaw ? raw : current
+    }
+
     /// How far (in samples) a lookup may drift from the requested sample: half a stride, at least one sample.
     static func tolerance(stride: Int) -> Int { max(1, stride / 2) }
 

@@ -86,3 +86,25 @@ struct PlaybackLookaheadTests {
         #expect(PlaybackLookahead.needsReopen(lastDecoded: 600, target: 3))
     }
 }
+
+@Suite("Playback stride debounce")
+struct PlaybackStrideDebounceTests {
+    @Test func singleLateTickDoesNotChangeStride() {
+        // Steady 1-sample playback with an occasional 2-sample step (a late display-link tick).
+        var stride = 1, previousRaw: Int? = nil
+        for raw in [1, 1, 2, 1, 1, 1, 2, 1, 2, 1] {
+            stride = PlaybackLookahead.settledStride(raw: raw, previousRaw: previousRaw, current: stride)
+            previousRaw = raw
+            #expect(stride == 1)
+        }
+    }
+
+    @Test func sustainedStrideIsAdoptedAndShrinkingIsImmediate() {
+        // Sleep at 12 Hz advances 5 samples per tick: adopted on the second agreeing step.
+        #expect(PlaybackLookahead.settledStride(raw: 5, previousRaw: 1, current: 1) == 1)
+        #expect(PlaybackLookahead.settledStride(raw: 5, previousRaw: 5, current: 1) == 5)
+        // Back to 60 Hz: one 1-sample step is enough.
+        #expect(PlaybackLookahead.settledStride(raw: 1, previousRaw: 5, current: 5) == 1)
+        #expect(PlaybackLookahead.settledStride(raw: 3, previousRaw: 5, current: 5) == 3)
+    }
+}
