@@ -151,8 +151,10 @@ extension Pet {
             let clipID = ObjectIdentifier(clip)
             // Ongoing settle after a clip switch: the incoming clip eases from the outgoing pose's placement to its own.
             var settleNow = CGVector.zero
+            // While the pet is held or flying the hand / physics own her position: no settle easing, no crossfade.
+            let handled = motion.active || view.pressed
             if let settle = transitionSettle {
-                if case .desktop = mode, blinkTravel == nil, let remaining = settle.offset(at: now) {
+                if case .desktop = mode, blinkTravel == nil, !handled, let remaining = settle.offset(at: now) {
                     settleNow = remaining
                     transform.position.x += remaining.dx
                     transform.position.y += remaining.dy
@@ -170,7 +172,7 @@ extension Pet {
             if needsDraw {
                 if let frame = clip.metalFrame(sample: index) {
                     if let prev = lastShownMetalFrame, prev.clip != clipID, let prevTransform = lastMetalDraw?.transform,
-                       case .desktop = mode, blinkTravel == nil, now - lastMetalDrawAt < 0.3,
+                       case .desktop = mode, blinkTravel == nil, !handled, now - lastMetalDrawAt < 0.3,
                        prevTransform.panelSize == transform.panelSize,
                        let outgoing = prev.frame.stance(), let incoming = frame.stance() {
                         // Align the incoming clip with where the character visibly stands right now (including any
@@ -188,6 +190,7 @@ extension Pet {
                     if activeFade == nil,
                        !reduceMotionEnabled,
                        blinkTravel == nil,
+                       !handled,
                        case .desktop = mode,
                        let prev = lastShownMetalFrame,
                        let prevTransform = lastMetalDraw?.transform,

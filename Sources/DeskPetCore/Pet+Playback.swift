@@ -42,6 +42,7 @@ extension Pet {
         case .wake: return wakeClip
         default: break
         }
+        if let pinned = pinnedClips[action] { return pinned }
         if let idx = clipLRU.firstIndex(where: { $0.action == action }) {
             let entry = clipLRU.remove(at: idx)
             clipLRU.append(entry)

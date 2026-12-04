@@ -604,6 +604,77 @@ func adaptiveTailFrames(from final: RawFrame, to target: RawFrame) -> Int {
     return min(30, max(10, 10 + Int((gap * 0.4).rounded())))
 }
 
+/// Pixels that actually change between the two reference drawings (max premultiplied channel delta > `threshold`),
+/// dilated by `radius` px so in-betweens of moving parts keep a margin of VideoToolbox output around them.
+func buildMotionMask(curr: RawFrame, next: RawFrame, threshold: Int = 8, radius: Int = 4) -> [UInt8] {
+    let w = curr.width, h = curr.height
+    var moving = [UInt8](repeating: 0, count: w * h)
+    for i in 0..<(w * h) {
+        let o = i * 4
+        var d = 0
+        for c in 0..<4 { d = max(d, abs(Int(curr.bgra[o + c]) - Int(next.bgra[o + c]))) }
+        if d > threshold { moving[i] = 1 }
+    }
+    guard radius > 0 else { return moving }
+    var horiz = [UInt8](repeating: 0, count: w * h)
+    for y in 0..<h {
+        var last = -Int.max / 2
+        for x in 0..<w { if moving[y * w + x] != 0 { last = x }; if x - last <= radius { horiz[y * w + x] = 1 } }
+        last = Int.max / 2
+        for x in stride(from: w - 1, through: 0, by: -1) { if moving[y * w + x] != 0 { last = x }; if last - x <= radius { horiz[y * w + x] = 1 } }
+    }
+    var out = [UInt8](repeating: 0, count: w * h)
+    for x in 0..<w {
+        var last = -Int.max / 2
+        for y in 0..<h { if horiz[y * w + x] != 0 { last = y }; if y - last <= radius { out[y * w + x] = 1 } }
+        last = Int.max / 2
+        for y in stride(from: h - 1, through: 0, by: -1) { if horiz[y * w + x] != 0 { last = y }; if last - y <= radius { out[y * w + x] = 1 } }
+    }
+    return out
+}
+
+/// VideoToolbox frame-rate conversion does not reproduce static content exactly: between two practically identical
+/// drawings it can tint or whiten whole areas (measured: skin up to ±9 levels, frames up to +7 blue), which flickers
+/// as a face-colour change. Outside the motion mask the in-between is replaced by the exact blend of the two drawings;
+/// inside it the interpolator's colour bias (measured on those static, opaque pixels) is subtracted.
+func protectStaticPixels(_ outBuf: CVPixelBuffer, curr: RawFrame, next: RawFrame, phase: Float, motion: [UInt8]) {
+    CVPixelBufferLockBaseAddress(outBuf, [])
+    defer { CVPixelBufferUnlockBaseAddress(outBuf, []) }
+    let w = curr.width, h = curr.height
+    let bpr = CVPixelBufferGetBytesPerRow(outBuf)
+    let base = CVPixelBufferGetBaseAddress(outBuf)!.assumingMemoryBound(to: UInt8.self)
+    let t = max(0, min(1, phase)), inv = 1 - t
+    @inline(__always) func blended(_ o: Int, _ c: Int) -> Int { Int((inv * Float(curr.bgra[o + c]) + t * Float(next.bgra[o + c])).rounded()) }
+    // 1) colour bias of the interpolator on static opaque pixels
+    var bias = [0.0, 0.0, 0.0], n = 0.0
+    for y in 0..<h {
+        let row = base + y * bpr
+        for x in 0..<w where motion[y * w + x] == 0 {
+            let o = (y * w + x) * 4, d = x * 4
+            guard curr.bgra[o + 3] >= 250, row[d + 3] >= 250 else { continue }
+            for c in 0..<3 { bias[c] += Double(Int(row[d + c]) - blended(o, c)) }
+            n += 1
+        }
+    }
+    let correction = n > 200 ? bias.map { Int(($0 / n).rounded()) } : [0, 0, 0]
+    // 2) static pixels: exact blend of the drawings; moving pixels: bias-corrected interpolation, kept premultiplied
+    for y in 0..<h {
+        let row = base + y * bpr
+        for x in 0..<w {
+            let o = (y * w + x) * 4, d = x * 4
+            if motion[y * w + x] == 0 {
+                let a = blended(o, 3)
+                row[d + 3] = UInt8(max(0, min(255, a)))
+                for c in 0..<3 { row[d + c] = UInt8(max(0, min(Int(row[d + 3]), blended(o, c)))) }
+            } else if correction != [0, 0, 0] {
+                let a = Int(row[d + 3])
+                guard a > 0 else { continue }
+                for c in 0..<3 { row[d + c] = UInt8(max(0, min(a, Int(row[d + c]) - correction[c] * a / 255))) }
+            }
+        }
+    }
+}
+
 /// Recombines interpolated straight-RGB and grayscale-Alpha CVPixelBuffers into a clean premultiplied 32BGRA buffer.
 /// Returns `false` (and holds the nearest original) if the interpolated alpha leaves the motion envelope or blends two poses.
 @discardableResult
@@ -1168,6 +1239,7 @@ func main() throws {
             try runSyncProcess(processor: alphaProc, params: alphaParams)
 
             let (unionMask, maxRefArea) = buildDilatedUnionMask(curr: currFrame, next: nextFrame, radius: 24)
+            let motionMask = buildMotionMask(curr: currFrame, next: nextFrame)
             for idx in 0..<phases.count {
                 let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
                 let ok = combineRGBAndAlphaSafe(
@@ -1181,6 +1253,7 @@ func main() throws {
                     outBuf: outPB
                 )
                 if !ok { fallbackCount += 1 }
+                else { protectStaticPixels(outPB, curr: currFrame, next: nextFrame, phase: phases[idx], motion: motionMask) }
                 try emitFrame(outPB)
                 if opts.previewPNG != nil && i == previewSourceIdx, let cg = makeCGImage(from: outPB) {
                     previewCaptures.append(("interp_\(phases[idx])", cg))
@@ -1237,6 +1310,7 @@ func main() throws {
                 )!
                 try runSyncProcess(processor: flowProc, params: flowParams)
                 let (unionMask, maxRefArea) = buildDilatedUnionMask(curr: finalFrame, next: alignedTarget, radius: 24)
+                let tailMotionMask = buildMotionMask(curr: finalFrame, next: alignedTarget)
                 for step in 1..<nTail {
                     let u = Float(step) / Float(nTail)
                     let eased = u * u * u * (u * (u * 6 - 15) + 10) // smootherstep: gentle start and landing
@@ -1264,7 +1338,9 @@ func main() throws {
                         rgbBuf: dstRGB0, alphaBuf: dstAlpha0, curr: finalFrame, next: alignedTarget,
                         phase: eased, unionMask: unionMask, maxRefArea: maxRefArea, outBuf: outPB
                     )
-                    if !morphed {
+                    if morphed {
+                        protectStaticPixels(outPB, curr: finalFrame, next: alignedTarget, phase: eased, motion: tailMotionMask)
+                    } else {
                         tailFallbacks += 1
                         let dissolve = linearBlendAlpha(curr: finalFrame, next: alignedTarget, phase: eased)
                         if blendGhostCount(alpha: dissolve, width: w, height: h, curr: finalFrame, next: alignedTarget) <= maxBlendGhostPixels {

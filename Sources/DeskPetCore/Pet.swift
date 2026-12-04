@@ -130,7 +130,8 @@ final class Pet {
     /// Whether SpriteKit overlays were on screen at the previous `display` call.
     var hadSceneOverlay = false
     /// Longest a newly started clip (or reaction) holds its clock while its first frame is decoded off-main.
-    static let firstFrameHoldLimit: TimeInterval = 0.75
+    /// Short enough that a cold clip never visibly freezes an interaction (a hold used to last up to 0.75 s).
+    static let firstFrameHoldLimit: TimeInterval = 0.15
     /// Clip whose first Metal frame is still being decoded; its playback clock starts once that frame is on screen.
     var firstFrameHold: (clip: ObjectIdentifier, since: TimeInterval)?
     /// Set by `display` when the held clip had no frame ready during the current tick.
@@ -282,6 +283,8 @@ final class Pet {
         didSet {
             if let old = oldValue, old.clip !== activeReaction?.clip && old.clip !== currentClip {
                 old.clip.stopStreaming()
+                // Keep pinned interaction clips primed at frame 0 for the next grab / landing.
+                if metalView != nil, pinnedClips[old.action] === old.clip { old.clip.prefetchMetalStart() }
             }
             if oldValue != nil && activeReaction == nil && activity == .idle && !perchState.perchedPose
                 && walk == nil && blinkTravel == nil && perchState.windowTravel == nil {
@@ -302,6 +305,10 @@ final class Pet {
     // Small LRU pool for frequent interactive/companion clips (lift, shy, impact, waitForFood, etc.) so user interactions never stall on disk open.
     var clipLRU: [(action: Activity, clip: Clip)] = []
     static let maxCachedClips = 3
+    /// Interaction clips that must start instantly (grab, hard landing, squash): created at launch, primed at frame 0
+    /// and never evicted by the small LRU, so throwing the pet never waits on opening a movie.
+    static let pinnedActions: [Activity] = [.lift, .impact, .gravitySquash]
+    var pinnedClips: [Activity: Clip] = [:]
     var currentClip: Clip
     var desktop = PetDesktop(displays: [])
     var cachedMovementBounds: [CGRect] = []
@@ -453,6 +460,12 @@ final class Pet {
         wireGestures()
         play(.idle)
         if metalView != nil {
+            for action in Self.pinnedActions {
+                if let clip = try? Clip(action) {
+                    pinnedClips[action] = clip
+                    clip.prefetchMetalStart()
+                }
+            }
             // Warm the walk stride and perch breathing loops shortly after launch (utility QoS), so even the first run
             // or perch wraps its loop from memory instead of reopening the decoder mid-stride.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
