@@ -48,7 +48,7 @@ func parseRectSpec(_ s: String) -> CanvasRectSpec? {
 func parseArgs() -> Options {
     let args = CommandLine.arguments
     guard args.count >= 3 else {
-        fputs("Usage: interpolate-mov <input.mov> <output.mov> [--fps 60|48] [--quality 0.88] [--alpha-quality 0.90] [--kf 180] [--hw] [--preview out.png] [--tail-target idle.mov] [--tail-frames 12] [--tail-flip-x] [--src-rect w,h,top] [--tail-rect w,h,top]\n", stderr)
+        fputs("Usage: interpolate-mov <input.mov> <output.mov> [--fps 60|48] [--quality 0.88] [--alpha-quality 0.90] [--kf 180] [--hw] [--preview out.png] [--tail-target idle.mov] [--tail-frames 12|auto] [--tail-flip-x] [--src-rect w,h,top] [--tail-rect w,h,top]\n", stderr)
         exit(2)
     }
     var fps = 60
@@ -87,7 +87,8 @@ func parseArgs() -> Options {
             tailTarget = args[i + 1]
             i += 2
         case "--tail-frames" where i + 1 < args.count:
-            if let v = Int(args[i + 1]), v >= 0 { tailFrames = v }
+            if args[i + 1] == "auto" { tailFrames = -1 } // length from the pose gap, see `adaptiveTailFrames`
+            else if let v = Int(args[i + 1]), v >= 0 { tailFrames = v }
             i += 2
         case "--tail-flip-x":
             tailFlipX = true
@@ -531,8 +532,72 @@ func writeLinearBlend(curr: RawFrame, next: RawFrame, phase: Float, outBuf: CVPi
     }
 }
 
+/// Thick translucent pixels in an in-between where BOTH reference drawings are non-translucent: the signature of
+/// two poses blended together (a grey double image of a fast limb). Correct motion interpolation keeps such pixels
+/// solid or clear; antialiased contours are only 1–2 px wide, so a pixel counts only when its whole 3x3
+/// neighbourhood is translucent too. Calibrated on the shipped clips: clean in-betweens score ≤ 24, ghosted
+/// running frames 300–560.
+func blendGhostCount(alpha: [UInt8], width w: Int, height h: Int, curr: RawFrame, next: RawFrame) -> Int {
+    @inline(__always) func mid(_ v: UInt8) -> Bool { v > 40 && v < 215 }
+    @inline(__always) func soft(_ v: UInt8) -> Bool { v > 15 && v < 230 }
+    guard w > 2, h > 2 else { return 0 }
+    var ghost = 0
+    for y in 1..<(h - 1) {
+        for x in 1..<(w - 1) {
+            let i = y * w + x
+            guard mid(alpha[i]), !soft(curr.bgra[i * 4 + 3]), !soft(next.bgra[i * 4 + 3]) else { continue }
+            if mid(alpha[i - 1]) && mid(alpha[i + 1]) && mid(alpha[i - w]) && mid(alpha[i + w])
+                && mid(alpha[i - w - 1]) && mid(alpha[i - w + 1]) && mid(alpha[i + w - 1]) && mid(alpha[i + w + 1]) {
+                ghost += 1
+            }
+        }
+    }
+    return ghost
+}
+
+/// In-betweens with more blend-ghost pixels than this are rejected and replaced by the nearest drawing.
+let maxBlendGhostPixels = 60
+
+/// Fallback for a rejected in-between: hold the nearest original drawing (crisp, never a translucent double image).
+func writeNearestOriginal(curr: RawFrame, next: RawFrame, phase: Float, outBuf: CVPixelBuffer) {
+    writeOriginalClean(frame: phase < 0.5 ? curr : next, outBuf: outBuf)
+}
+
+/// Alpha plane of `writeLinearBlend(curr:next:phase:)`, for validating a dissolve before emitting it.
+func linearBlendAlpha(curr: RawFrame, next: RawFrame, phase: Float) -> [UInt8] {
+    let n = curr.width * curr.height
+    let t = max(0, min(1, phase)), inv = 1 - t
+    var out = [UInt8](repeating: 0, count: n)
+    for i in 0..<n {
+        let ca = Float(curr.bgra[i * 4 + 3] <= 15 ? 0 : (curr.bgra[i * 4 + 3] >= 253 ? 255 : curr.bgra[i * 4 + 3]))
+        let na = Float(next.bgra[i * 4 + 3] <= 15 ? 0 : (next.bgra[i * 4 + 3] >= 253 ? 255 : next.bgra[i * 4 + 3]))
+        let a = Int((inv * ca + t * na).rounded())
+        out[i] = UInt8(a <= 15 ? 0 : min(255, a))
+    }
+    return out
+}
+
+/// Where the character stands (source pixels): alpha-weighted centre, feet centre and lowest opaque row.
+func frameStance(_ f: RawFrame) -> (centerX: Double, feetX: Double, feetY: Double)? {
+    let w = f.width, h = f.height
+    var sx = 0.0, n = 0.0, bottom = -1
+    for y in 0..<h { for x in 0..<w where f.bgra[(y * w + x) * 4 + 3] >= 128 { sx += Double(x); n += 1; bottom = y } }
+    guard n > 0 else { return nil }
+    var fx = 0.0, fn = 0.0
+    for y in max(0, bottom - 24)...bottom { for x in 0..<w where f.bgra[(y * w + x) * 4 + 3] >= 128 { fx += Double(x); fn += 1 } }
+    return (sx / n, fn > 0 ? fx / fn : sx / n, Double(bottom))
+}
+
+/// Tail length for `--tail-frames auto`: 10 frames when the clip already ends near idle's first pose, up to 30
+/// (0.5 s at 60 fps) for big gaps, so large pose changes are not crammed into a sixth of a second.
+func adaptiveTailFrames(from final: RawFrame, to target: RawFrame) -> Int {
+    guard let a = frameStance(final), let b = frameStance(target) else { return 10 }
+    let gap = max(abs(a.centerX - b.centerX), abs(a.feetX - b.feetX), abs(a.feetY - b.feetY))
+    return min(30, max(10, 10 + Int((gap * 0.4).rounded())))
+}
+
 /// Recombines interpolated straight-RGB and grayscale-Alpha CVPixelBuffers into a clean premultiplied 32BGRA buffer.
-/// Returns `false` (and writes linear fallback) if the interpolated alpha diverges outside the motion envelope.
+/// Returns `false` (and holds the nearest original) if the interpolated alpha leaves the motion envelope or blends two poses.
 @discardableResult
 func combineRGBAndAlphaSafe(
     rgbBuf: CVPixelBuffer,
@@ -560,12 +625,15 @@ func combineRGBAndAlphaSafe(
     // Safety check: detect any optical-flow explosion outside the dilated union envelope.
     var outOfEnvelope = 0
     var interpArea = 0
+    var interpAlpha = [UInt8](repeating: 0, count: w * h)
     for y in 0..<h {
         let aRow = aBase.advanced(by: y * aBPR)
         let mRow = y * w
         for x in 0..<w {
             let o = x * 4
-            let rawA = (Int(aRow[o]) + Int(aRow[o + 1]) + Int(aRow[o + 2])) / 3
+            var rawA = (Int(aRow[o]) + Int(aRow[o + 1]) + Int(aRow[o + 2])) / 3
+            if unionMask[mRow + x] == 0 && rawA < 48 { rawA = 0 }
+            interpAlpha[mRow + x] = UInt8(rawA <= 15 ? 0 : min(255, rawA))
             if rawA > 20 {
                 interpArea += 1
                 if unionMask[mRow + x] == 0 {
@@ -574,8 +642,10 @@ func combineRGBAndAlphaSafe(
             }
         }
     }
-    if outOfEnvelope > 150 || interpArea > Int(Double(maxRefArea) * 1.25) + 600 {
-        writeLinearBlend(curr: curr, next: next, phase: phase, outBuf: outBuf)
+    if outOfEnvelope > 150 || interpArea > Int(Double(maxRefArea) * 1.25) + 600
+        || blendGhostCount(alpha: interpAlpha, width: w, height: h, curr: curr, next: next) > maxBlendGhostPixels {
+        // Optical flow failed (explosion, or VideoToolbox fell back to blending two poses): hold the nearest drawing.
+        writeNearestOriginal(curr: curr, next: next, phase: phase, outBuf: outBuf)
         return false
     }
 
@@ -1029,10 +1099,11 @@ func main() throws {
     writeOriginalClean(frame: finalFrame, outBuf: finalPB)
     try emitFrame(finalPB)
 
-    // Optional smooth return-to-idle tail: smoothstep premultiplied dissolve from `finalFrame`
-    // to canvas-aligned `tailTarget[0]` (exact colors, zero optical-flow distortion on large pose turns,
-    // and 100% solid alpha where silhouettes overlap).
-    if let tailPath = opts.tailTargetPath, opts.tailFrames > 0 {
+    // Optional return-to-idle tail from `finalFrame` to canvas-aligned `tailTarget[0]`. Each in-between is an
+    // optical-flow morph (shared flow for RGB and alpha); if that fails validation a plain dissolve is tried, and if
+    // the dissolve would show a double image too (poses far apart) the nearest endpoint is held instead.
+    var tailFallbacks = 0, tailLength = 0
+    if let tailPath = opts.tailTargetPath, opts.tailFrames != 0 {
         let (targetFrames, _) = try readFrames(url: URL(fileURLWithPath: tailPath), firstOnly: true)
         if let rawTarget = targetFrames.first {
             let alignedTarget = alignFrameToClipSpace(
@@ -1045,12 +1116,53 @@ func main() throws {
             )
             // Only emit transition tail when the ending differs noticeably from idle[0].
             if countChangedPixels(finalFrame, alignedTarget) >= 20 {
-                let nTail = opts.tailFrames
+                let nTail = opts.tailFrames > 0 ? opts.tailFrames : adaptiveTailFrames(from: finalFrame, to: alignedTarget)
+                tailLength = nTail
+                splitIntoPlanes(frame: finalFrame, rgbBuf: currRGB, alphaBuf: currAlpha, flowBuf: currFlowIn)
+                splitIntoPlanes(frame: alignedTarget, rgbBuf: nextRGB, alphaBuf: nextAlpha, flowBuf: nextFlowIn)
+                let srcPTS = CMTime(value: 0, timescale: 24), nextPTS = CMTime(value: 1, timescale: 24)
+                let flowParams = VTOpticalFlowParameters(
+                    sourceFrame: VTFrameProcessorFrame(buffer: currFlowIn, presentationTimeStamp: srcPTS)!,
+                    nextFrame: VTFrameProcessorFrame(buffer: nextFlowIn, presentationTimeStamp: nextPTS)!,
+                    submissionMode: .random,
+                    destinationOpticalFlow: opticalFlow
+                )!
+                try runSyncProcess(processor: flowProc, params: flowParams)
+                let (unionMask, maxRefArea) = buildDilatedUnionMask(curr: finalFrame, next: alignedTarget, radius: 24)
                 for step in 1..<nTail {
                     let u = Float(step) / Float(nTail)
-                    let eased = u * u * (3.0 - 2.0 * u)
+                    let eased = u * u * u * (u * (u * 6 - 15) + 10) // smootherstep: gentle start and landing
+                    let dstPTS = CMTime(value: Int64((eased * 240).rounded()), timescale: 240)
+                    let rgbParams = VTFrameRateConversionParameters(
+                        sourceFrame: VTFrameProcessorFrame(buffer: currRGB, presentationTimeStamp: srcPTS)!,
+                        nextFrame: VTFrameProcessorFrame(buffer: nextRGB, presentationTimeStamp: nextPTS)!,
+                        opticalFlow: opticalFlow,
+                        interpolationPhase: [eased],
+                        submissionMode: .random,
+                        destinationFrames: [VTFrameProcessorFrame(buffer: dstRGB0, presentationTimeStamp: dstPTS)!]
+                    )!
+                    let alphaParams = VTFrameRateConversionParameters(
+                        sourceFrame: VTFrameProcessorFrame(buffer: currAlpha, presentationTimeStamp: srcPTS)!,
+                        nextFrame: VTFrameProcessorFrame(buffer: nextAlpha, presentationTimeStamp: nextPTS)!,
+                        opticalFlow: opticalFlow,
+                        interpolationPhase: [eased],
+                        submissionMode: .random,
+                        destinationFrames: [VTFrameProcessorFrame(buffer: dstAlpha0, presentationTimeStamp: dstPTS)!]
+                    )!
+                    try runSyncProcess(processor: rgbProc, params: rgbParams)
+                    try runSyncProcess(processor: alphaProc, params: alphaParams)
                     let outPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
-                    writeLinearBlend(curr: finalFrame, next: alignedTarget, phase: eased, outBuf: outPB)
+                    let morphed = combineRGBAndAlphaSafe(
+                        rgbBuf: dstRGB0, alphaBuf: dstAlpha0, curr: finalFrame, next: alignedTarget,
+                        phase: eased, unionMask: unionMask, maxRefArea: maxRefArea, outBuf: outPB
+                    )
+                    if !morphed {
+                        tailFallbacks += 1
+                        let dissolve = linearBlendAlpha(curr: finalFrame, next: alignedTarget, phase: eased)
+                        if blendGhostCount(alpha: dissolve, width: w, height: h, curr: finalFrame, next: alignedTarget) <= maxBlendGhostPixels {
+                            writeLinearBlend(curr: finalFrame, next: alignedTarget, phase: eased, outBuf: outPB)
+                        } // else: combineRGBAndAlphaSafe already held the nearest endpoint
+                    }
                     try emitFrame(outPB)
                 }
                 let endPB = makePixelBuffer(width: w, height: h, templateAttributes: nil)
@@ -1077,9 +1189,10 @@ func main() throws {
 
     let elapsed = Date().timeIntervalSince(startWall)
     let outSize = (try? FileManager.default.attributesOfItem(atPath: outURL.path)[.size] as? Int) ?? 0
-    print(String(format: "RESULT|%@|%d|%lld|%d|%d|%.2f|fb=%d|st=%d",
+    print(String(format: "RESULT|%@|%d|%lld|%d|%d|%.2f|fb=%d|st=%d|tail=%d|tailfb=%d",
                  inURL.deletingPathExtension().lastPathComponent,
-                 sourceFrames.count, encodedFrames, srcSize, outSize, elapsed, fallbackCount, staticBypassCount))
+                 sourceFrames.count, encodedFrames, srcSize, outSize, elapsed, fallbackCount, staticBypassCount,
+                 tailLength, tailFallbacks))
 }
 
 try main()
