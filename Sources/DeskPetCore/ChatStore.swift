@@ -20,7 +20,7 @@ enum SQLiteValue: Sendable, Equatable {
 @MainActor
 final class ChatStore {
     static let maxMemories = 64
-    static let maxMemoryLength = 240
+    nonisolated static let maxMemoryLength = 240
     nonisolated(unsafe) let db: OpaquePointer
     static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     /// Cached statement for the hot `setting(_:)` lookup; finalized in `deinit` before the connection closes.
@@ -352,7 +352,7 @@ final class ChatStore {
     }
 
     @discardableResult
-    func complete(_ text: String, userID: Int64?, files: [ChatFileRef] = [], video: String? = nil) throws -> Bool {
+    func complete(_ text: String, userID: Int64?, files: [ChatFileRef] = [], video: String? = nil, reasoning: String? = nil) throws -> Bool {
         try transaction {
             if let video {
                 if userID == nil, try videoSummary(video) != nil { return false }
@@ -363,7 +363,8 @@ final class ChatStore {
                 try run("UPDATE messages SET delivered=1 WHERE id=? AND role='user'", [.int(userID)])
                 guard sqlite3_changes(db) == 1 else { throw failure() }
             }
-            try append(Turn(role: "assistant", content: text), delivered: true)
+            let id = try append(Turn(role: "assistant", content: text), delivered: true)
+            if let reasoning, !reasoning.isEmpty { try set(Data(reasoning.utf8), for: "reasoning.\(id)") }
             return true
         }
     }
@@ -375,14 +376,14 @@ final class ChatStore {
             .replacingOccurrences(of: "%", with: "\\%")
             .replacingOccurrences(of: "_", with: "\\_")
         let pattern = "%\(escaped)%"
-        let stmt = try statement("SELECT id,role,content,delivered,settings.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id WHERE content LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?")
+        let stmt = try statement("SELECT id,role,content,delivered,settings.value,thought.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id LEFT JOIN settings AS thought ON thought.name='reasoning.' || messages.id WHERE content LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?")
         defer { sqlite3_finalize(stmt) }
         try bind(stmt, [.text(pattern), .int(Int64(limit))])
         return try readMessageRows(stmt)
     }
 
     func allMessages() throws -> [SavedMessage] {
-        let stmt = try statement("SELECT id,role,content,delivered,settings.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id ORDER BY id DESC")
+        let stmt = try statement("SELECT id,role,content,delivered,settings.value,thought.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id LEFT JOIN settings AS thought ON thought.name='reasoning.' || messages.id ORDER BY id DESC")
         defer { sqlite3_finalize(stmt) }
         return try readMessageRows(stmt)
     }
@@ -390,7 +391,7 @@ final class ChatStore {
     func clearMessages() throws {
         try transaction {
             try execute("DELETE FROM messages")
-            try execute("DELETE FROM settings WHERE name LIKE 'attachments.%'")
+            try execute("DELETE FROM settings WHERE name LIKE 'attachments.%' OR name LIKE 'reasoning.%'")
         }
     }
 
@@ -413,7 +414,7 @@ final class ChatStore {
 
     func page(before: Int64 = .max, limit: Int = 50, deliveredOnly: Bool = false) throws -> [SavedMessage] {
         let filter = deliveredOnly ? " AND delivered=1" : ""
-        let stmt = try statement("SELECT id,role,content,delivered,settings.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id WHERE id<?" + filter + " ORDER BY id DESC LIMIT ?")
+        let stmt = try statement("SELECT id,role,content,delivered,settings.value,thought.value FROM messages LEFT JOIN settings ON settings.name='attachments.' || messages.id LEFT JOIN settings AS thought ON thought.name='reasoning.' || messages.id WHERE id<?" + filter + " ORDER BY id DESC LIMIT ?")
         defer { sqlite3_finalize(stmt) }
         try bind(stmt, [.int(before), .int(Int64(limit))])
         return try readMessageRows(stmt)
@@ -432,7 +433,10 @@ final class ChatStore {
                 if let bytes = sqlite3_column_blob(stmt, 4) {
                     refs = try JSONDecoder().decode([ChatFileRef].self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 4))))
                 } else { refs = [] }
-                rows.append(SavedMessage(id: id, turn: Turn(role: string(1), content: string(2), files: refs), delivered: sqlite3_column_int(stmt, 3) != 0))
+                let reasoning = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil
+                    : sqlite3_column_blob(stmt, 5).map { String(decoding: Data(bytes: $0, count: Int(sqlite3_column_bytes(stmt, 5))), as: UTF8.self) }
+                rows.append(SavedMessage(id: id, turn: Turn(role: string(1), content: string(2), files: refs, reasoning: reasoning),
+                                         delivered: sqlite3_column_int(stmt, 3) != 0))
             case SQLITE_DONE: return rows.reversed()
             default: throw failure()
             }

@@ -21,6 +21,13 @@ enum DesktopTool: String, CaseIterable, Sendable {
     case web = "search_web"
     case biliScroll = "scroll_bilibili"
     case biliSchedule = "manage_bilibili_schedule"
+    // Appended after the original tools so their order (part of the cached request prefix) stays the same.
+    case saveMemory = "save_memory"
+    case forgetMemory = "forget_memory"
+    case searchHistory = "search_chat_history"
+    case focusTimer = "manage_focus_timer"
+    case weather = "get_weather"
+    case miniGame = "open_mini_game"
 
     var requiresApproval: Bool {
         self == .createEvent || self == .createReminder
@@ -42,13 +49,26 @@ enum DesktopTool: String, CaseIterable, Sendable {
         case .power: return "电量与供电状态"
         case .biliScroll: return "B 站视频"
         case .biliSchedule: return "刷 B 站定时计划"
+        case .saveMemory: return "保存长期记忆"
+        case .forgetMemory: return "删除长期记忆"
+        case .searchHistory: return "聊天记录"
+        case .focusTimer: return "专注计时"
+        case .weather: return "天气"
+        case .miniGame: return "小游戏"
         }
     }
 
     /// Progress line shown while this tool runs. DeepSeek.respond currently builds the same string inline;
     /// it should call this instead so the two cannot drift apart.
     var statusText: String {
-        (requiresApproval ? "正在准备" : (self == .biliScroll ? "正在刷" : "正在查询")) + title + "…"
+        switch self {
+        case .saveMemory: return "正在记下这件事…"
+        case .forgetMemory: return "正在整理长期记忆…"
+        case .searchHistory: return "正在翻聊天记录…"
+        case .focusTimer: return "正在设置专注计时…"
+        case .miniGame: return "正在打开小游戏…"
+        default: return (requiresApproval ? "正在准备" : (self == .biliScroll ? "正在刷" : "正在查询")) + title + "…"
+        }
     }
 
     /// Working animation while the tool runs; nil leaves the current pose (approval-gated tools wait on a dialog).
@@ -56,8 +76,10 @@ enum DesktopTool: String, CaseIterable, Sendable {
         switch self {
         case .balance, .cache: return .archiving
         case .nearby, .biliScroll, .biliSchedule: return .paceSearch
-        case .createEvent, .createReminder: return nil
-        case .time, .location, .power, .events, .reminders, .codexUsage, .web: return .busyTyping
+        case .createEvent, .createReminder, .focusTimer, .miniGame: return nil
+        case .time, .location, .power, .events, .reminders, .codexUsage, .web, .weather: return .busyTyping
+        case .saveMemory, .forgetMemory: return .lightRecord
+        case .searchHistory: return .archiving
         }
     }
 
@@ -115,12 +137,37 @@ enum DesktopTool: String, CaseIterable, Sendable {
             description = "查看或修改每日自动定时刷 B 站的时间点（支持设置多个时间，例如 ['00:35', '08:30', '21:00']）。"
             properties["action"] = ["type": "string", "enum": ["list", "set", "add", "remove", "enable", "disable"], "description": "list=查看，set=替换全部时间并开启，add=追加时间并开启，remove=删除指定时间，enable=开启，disable=关闭"]
             properties["times"] = ["type": "array", "items": ["type": "string"], "description": "24小时制时间列表，如 ['08:30', '21:00']"]
+        case .saveMemory:
+            description = "仅当用户本轮明确要求记住某件事时，把它作为一条长期记忆保存在本机。"
+            properties["fact"] = ["type": "string", "minLength": 1, "maxLength": .number(Double(ChatStore.maxMemoryLength)),
+                                  "description": "用一句简洁的陈述句写下用户要求记住的内容，不加推测"]
+        case .forgetMemory:
+            description = "用户要求忘掉某条长期记忆时，按关键词删除唯一匹配的那一条。"
+            properties["keyword"] = ["type": "string", "minLength": 1, "maxLength": 120, "description": "要忘掉的记忆原文或其中的关键词"]
+        case .searchHistory:
+            description = "检索本机更早的聊天记录，回忆当前对话里没有的往事。返回匹配的消息片段。"
+            properties["query"] = ["type": "string", "minLength": 1, "maxLength": 64, "description": "关键词，多个关键词用空格分隔"]
+        case .focusTimer:
+            description = "开始专注番茄钟、开始休息、结束计时，或查看计时状态与今日专注时长。"
+            properties["action"] = ["type": "string", "enum": ["start", "break", "stop", "status"], "description": "start=开始专注，break=开始休息，stop=结束计时，status=查看状态"]
+            properties["minutes"] = ["type": "integer", "minimum": 1, "maximum": 240, "description": "专注默认 25 分钟，休息默认 5 分钟"]
+        case .weather:
+            description = "查询天气实况和未来几天预报。不填 city 时使用这台 Mac 的当前位置。"
+            properties["city"] = ["type": "string", "minLength": 1, "maxLength": 64, "description": "可选，城市或地区名，例如 杭州"]
+            properties["days"] = ["type": "integer", "minimum": 1, "maximum": 7, "description": "预报天数，默认 3"]
+        case .miniGame:
+            description = "为用户打开桌面小游戏：" + MiniGameMode.allCases.map { $0.rawValue + "=" + $0.title }.joined(separator: "，") + "。"
+            properties["game"] = ["type": "string", "enum": .array(MiniGameMode.allCases.map { .string($0.rawValue) })]
         }
         var schema: [String: JSONValue] = ["type": "object", "properties": .object(properties), "additionalProperties": false]
         if self == .nearby || self == .web { schema["required"] = ["query"] }
         if self == .createEvent { schema["required"] = ["title", "start"] }
         if self == .createReminder { schema["required"] = ["title"] }
-        if self == .biliSchedule { schema["required"] = ["action"] }
+        if self == .biliSchedule || self == .focusTimer { schema["required"] = ["action"] }
+        if self == .saveMemory { schema["required"] = ["fact"] }
+        if self == .forgetMemory { schema["required"] = ["keyword"] }
+        if self == .searchHistory { schema["required"] = ["query"] }
+        if self == .miniGame { schema["required"] = ["game"] }
         return (description, .object(schema))
     }
 
@@ -130,9 +177,12 @@ enum DesktopTool: String, CaseIterable, Sendable {
         session: URLSession,
         store: ChatStore?,
         authorize: (@MainActor (String, String, String) -> Bool)? = nil,
-        status: (@MainActor (String) -> Void)? = nil
+        status: (@MainActor (String) -> Void)? = nil,
+        host: (any DesktopToolHost)? = nil
     ) async throws -> String {
         switch self {
+        case .saveMemory, .forgetMemory, .searchHistory, .focusTimer, .weather, .miniGame:
+            return try await assistantCall(args, session: session, store: store, host: host)
         case .codexUsage:
             guard args.isEmpty else { throw ExtensionError("用量工具无需参数。") }
             return try await CodexUsage.read()
@@ -296,6 +346,17 @@ final class LocationLookup: NSObject, @preconcurrency CLLocationManagerDelegate 
     private var query: String?
     private var radius = 3000
     private var timeoutMessage = "定位超时，请稍后重试。"
+    /// `coordinate()` only wants the fix itself, not an address or a map search.
+    private var coordinateOnly = false
+    private var lastFix: CLLocation?
+
+    /// The Mac's current location, or an error carrying the same user-facing reason `read()` would report.
+    func coordinate() async throws -> CLLocation {
+        coordinateOnly = true
+        let message = try await read()
+        guard let lastFix else { throw ExtensionError(message) }
+        return lastFix
+    }
 
     func read(query: String? = nil, radius: Int = 3000) async throws -> String {
         self.query = query
@@ -337,6 +398,11 @@ final class LocationLookup: NSObject, @preconcurrency CLLocationManagerDelegate 
         guard pending != nil, cancelMapRequest == nil else { return }
         guard let fix = locations.last(where: { CLLocationCoordinate2DIsValid($0.coordinate) && $0.horizontalAccuracy >= 0 && abs($0.timestamp.timeIntervalSinceNow) < 60 }) else {
             finish("系统未提供近期位置，暂时无法确定当前位置。")
+            return
+        }
+        if coordinateOnly {
+            lastFix = fix
+            finish("")
             return
         }
         if let query {

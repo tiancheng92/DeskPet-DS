@@ -814,8 +814,12 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
 
 extension DeskPet {
     @objc func openMiniGame(_ sender: NSMenuItem) {
-        guard !pet.systemResting, let game = sender.representedObject as? String,
-              let screen = pet.panel.screen ?? NSScreen.main else { return }
+        guard let game = sender.representedObject as? String else { return }
+        openMiniGame(named: game)
+    }
+
+    func openMiniGame(named game: String) {
+        guard !pet.systemResting, let screen = pet.panel.screen ?? NSScreen.main else { return }
         if unprompted { cancelRequest() }
         if pet.activity.isSleeping { pet.play(.wake) }
         if miniGames == nil {

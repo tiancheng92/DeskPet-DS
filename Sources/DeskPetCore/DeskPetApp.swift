@@ -667,3 +667,5 @@ final class DeskPet: NSObject, NSApplicationDelegate {
 
     @objc func quit() { NSApp.terminate(nil) }
 }
+
+extension DeskPet: DesktopToolHost {}

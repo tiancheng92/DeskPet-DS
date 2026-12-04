@@ -226,11 +226,13 @@ extension DeskPet {
             refs.append(try await attachment.upload(key: key, session: requestSession))
         }
         try Task.checkCancellation()
+        let thinking = ThinkingPolicy.effort(input: input, hasAttachments: !attachments.isEmpty,
+                                             usesSkill: skill != nil, usesMCP: client != nil)
         let reply = try await DeepSeek.respond(
             key: key, history: history, activity: activity, input: message, files: refs,
             facts: try store?.memories() ?? [], occasion: occasion, bondContext: library?.affection.promptContext,
             skill: skill, client: client,
-            session: requestSession, store: store,
+            session: requestSession, store: store, thinking: thinking, host: self,
             status: { message in
                 if self.generation == id && input != nil {
                     self.chat.status.stringValue = message
@@ -280,14 +282,15 @@ extension DeskPet {
             return
         }
         do {
-            let inserted = try store?.complete(reply.text, userID: input == nil ? nil : userMessageID, files: files, video: summary)
+            let inserted = try store?.complete(reply.text, userID: input == nil ? nil : userMessageID, files: files, video: summary,
+                                               reasoning: reply.reasoning)
             if let summary { completedVideo = summary; if inserted != true { chat.cancelStreamingReply(); return } }
             storeError = nil
         } catch { reportStoreError(error); if summary != nil { chat.cancelStreamingReply(); return } }
         if input != nil { userMessageID = nil; requestAttachments = [] }
         if let input { history.append(Turn(role: "user", content: input, files: files)) }
-        history.append(Turn(role: "assistant", content: reply.text))
-        history = Array(history.suffix(12))
+        history.append(Turn(role: "assistant", content: reply.text, reasoning: reply.reasoning))
+        history = ChatContext.trimmed(history)
         chat.finishStreamingReply(reply.text)
         chat.status.stringValue = storeError ?? "DeepSeek"
         let actions = event ? [] : reply.sequence
@@ -306,5 +309,52 @@ extension DeskPet {
             }
         }
         scheduleGreeting()
+    }
+}
+
+// The built-in tools' bridge into the app (see `DesktopToolHost`; the conformance is declared next to the class).
+extension DeskPet {
+    func memoriesChanged(saved: String?, forgot: String?) {
+        library?.refreshMemories()
+        if let saved {
+            PetToast.shared.show("已记住：" + saved, symbol: "brain.head.profile")
+        } else if let forgot {
+            PetToast.shared.show("已忘掉：" + forgot, symbol: "eraser")
+        }
+    }
+
+    func focusTimerTool(action: String, minutes: Int?) -> String {
+        let clock = DateFormatter()
+        clock.dateFormat = "HH:mm"
+        switch action {
+        case "start":
+            let length = min(240, max(1, minutes ?? 25))
+            beginFocus(minutes: length)
+            return "已开始 \(length) 分钟专注，预计 \(clock.string(from: focusTimer.endDate ?? Date())) 结束。"
+        case "break":
+            let length = min(240, max(1, minutes ?? 5))
+            focusTimer.startBreak(minutes: length)
+            if !pet.systemResting && !pet.activity.isSleeping && pet.perch == nil {
+                pet.perform([Activity.stretch.file, Activity.yawning.file])
+            }
+            return "已开始 \(length) 分钟休息，预计 \(clock.string(from: focusTimer.endDate ?? Date())) 结束。"
+        case "stop":
+            guard focusTimer.isActive else { return "现在没有进行中的专注或休息计时。" }
+            let wasBreak = focusTimer.isBreak
+            stopFocus()
+            return wasBreak ? "已结束休息计时。" : "已结束专注计时（提前结束的这段不计入专注时长）。"
+        default:
+            let today = library?.focusStats.todayMinutesValue() ?? 0
+            let total = library?.focusStats.totalMinutes ?? 0
+            let stats = "今日已专注 \(today) 分钟，累计 \(total) 分钟。"
+            guard focusTimer.isActive, let remaining = focusTimer.formattedRemaining() else { return "现在没有计时。" + stats }
+            return (focusTimer.isBreak ? "正在休息" : "正在专注") + "，剩余 \(remaining)（共 \(focusTimer.plannedMinutes) 分钟）。" + stats
+        }
+    }
+
+    func openMiniGameTool(_ mode: MiniGameMode) -> String {
+        guard !pet.systemResting else { return "现在屏幕锁定或休眠，没法打开小游戏。" }
+        openMiniGame(named: mode.rawValue)
+        return miniGames == nil ? "小游戏没有打开。" : "已打开「\(mode.title)」。"
     }
 }
