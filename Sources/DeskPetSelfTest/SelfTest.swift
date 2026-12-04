@@ -472,7 +472,11 @@ extension DeskPet {
                 previous = current
                 if frame == 119 { break }
             }
-            precondition(landed && arrived && positions > 10 && abs(previous.x-endX) < 1.1)
+            // A fixed distance takes fewer ticks at a faster walk; require at least ~7 incremental steps at 18 poses/s scale.
+            let minimumSteps = Int(10 * 18 / WalkPlayback.posesPerSecond)
+            precondition(landed, "走路未进入落地姿势")
+            precondition(arrived && abs(previous.x-endX) < 1.1, "走路未到达终点：\(previous.x) vs \(endX)")
+            precondition(positions > minimumSteps, "走路位移步数过少：\(positions)")
         }
         pet.perform(["left","rice"])
         pet.tick(at:ProcessInfo.processInfo.systemUptime+300)
@@ -738,7 +742,8 @@ extension DeskPet {
         lock.post(name:Self.screenLocked,object:nil)
         precondition(pet.systemResting && pet.activity == .walk)
         let start = ProcessInfo.processInfo.systemUptime
-        pet.tick(at:start+2)
+        // 36 walk poses in: still on the way to the corner (2 s at the old 18 poses/s).
+        pet.tick(at:start+36/WalkPlayback.posesPerSecond)
         let midway = pet.panel.frame.origin
         precondition(midway.x > from.x && midway.x < corner.x && midway.y < from.y)
         lock.post(name:Self.screenLocked,object:nil)

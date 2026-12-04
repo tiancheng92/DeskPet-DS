@@ -26,7 +26,9 @@ struct IdleRest: Sendable {
 
 // The original turn plays once. Poses 27..<37 have matching strides and a steady expression.
 struct WalkPlayback: Sendable {
-    static let posesPerSecond = Clip.fps * 1.5
+    // 24 poses/s ≈ 120 samples/s of the 60 fps walk clip: an even 2 samples per 60 Hz tick and 1 per 120 Hz tick.
+    // (18 poses/s = 90 samples/s alternated 1- and 2-sample steps, which made the legs stutter.)
+    static let posesPerSecond = Clip.fps * 2
     static func speed(for width: CGFloat) -> CGFloat { 9 * width / Clip.canvas.width * posesPerSecond }
     static let stridePoses = 27..<37
     static func runningPose(at phase: Double) -> Double {
