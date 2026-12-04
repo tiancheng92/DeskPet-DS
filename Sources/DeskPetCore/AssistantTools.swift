@@ -46,6 +46,34 @@ extension DesktopTool {
             let days = args["days"]?.intValue ?? 3
             guard (1...7).contains(days) else { return "days 必须是 1 至 7 之间的整数。" }
             return try await WeatherLookup.read(city: city?.isEmpty == true ? nil : city, days: days, session: session)
+        case .installMCP:
+            guard let host else { return "暂时无法安装 MCP 服务。" }
+            let servers: [MCPServer]
+            do {
+                if let config = args["config"]?.stringValue, !config.isEmpty {
+                    servers = try MCPInstallSpec.parse(config)
+                } else {
+                    var entry: [String: JSONValue] = [:]
+                    for key in ["command", "args", "env", "url"] { entry[key] = args[key] }
+                    let name = args["name"]?.stringValue.map { JSONValue.string($0) }
+                    let wrapped: JSONValue = name.flatMap(\.stringValue).map { .object(["mcpServers": .object([$0: .object(entry)])]) } ?? .object(entry)
+                    servers = try MCPInstallSpec.parse(String(decoding: try JSONEncoder().encode(wrapped), as: UTF8.self))
+                }
+            } catch { return "无法安装：" + error.localizedDescription }
+            return await host.installMCPServers(servers)
+        case .installSkill:
+            guard let host else { return "暂时无法安装技能。" }
+            return await host.installSkill(name: args["name"]?.stringValue, markdown: args["content"]?.stringValue,
+                                           url: args["url"]?.stringValue, path: args["path"]?.stringValue)
+        case .listExtensions:
+            guard let host else { return "暂时无法读取扩展。" }
+            return await host.listExtensions()
+        case .selectExtension:
+            guard let host else { return "暂时无法切换扩展。" }
+            guard let kind = args["kind"]?.stringValue, ["skill", "mcp"].contains(kind), let name = args["name"]?.stringValue else {
+                return "kind 必须是 skill 或 mcp，并提供 name。"
+            }
+            return await host.selectExtension(kind: kind, name: name)
         default:
             throw ExtensionError("未知的内置工具。")
         }

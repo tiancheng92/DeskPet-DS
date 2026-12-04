@@ -58,7 +58,7 @@ extension DeskPet {
             guard let self, let loaded else { return }
             if let server = selectedServer { selectedServer = loaded.config.servers.first { $0.id == server.id && $0.enabled } }
             if let skill = selectedSkill, !loaded.config.folders.contains(skill.folder) { selectedSkill = nil }
-            if activeInput != nil && task != nil { stopAnswer() }
+            if activeInput != nil && task != nil && !extensionInstallInProgress { stopAnswer() }
             updateExtensionButton()
         }
         loaded.biliHasAPIKey = { [weak self] in
@@ -265,7 +265,7 @@ extension DeskPet {
                 let i = menu.addItem(withTitle:title, action:selector, keyEquivalent:"")
                 i.target = self; i.representedObject = object; i.state = checked ? .on : .off
             }
-            menu.addItem(.sectionHeader(title:"远程 MCP 服务"))
+            menu.addItem(.sectionHeader(title:"MCP 服务"))
             item("不使用 MCP", #selector(pickServer(_:)), checked:selectedServer == nil)
             for server in config.servers where server.enabled {
                 item(server.name, #selector(pickServer(_:)), server, checked:selectedServer?.id == server.id)

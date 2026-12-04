@@ -62,6 +62,8 @@ final class DeskPet: NSObject, NSApplicationDelegate {
     var miniGames: MiniGames?
     var selectedServer: MCPServer?
     var selectedSkill: LocalSkill?
+    /// Set while a chat-driven install saves the extension config, so the change doesn't cancel that same answer.
+    var extensionInstallInProgress = false
     var generation = 0
     var unprompted = false
     var ignored = 0

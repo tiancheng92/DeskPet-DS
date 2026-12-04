@@ -309,6 +309,7 @@ enum DeepSeek {
     用户让你去刷 B 站、找 B 站视频或推荐 B 站内容时，直接调用 scroll_bilibili（可按用户口述传入 keywords 和 count）。工具返回后，必须在回复正文里给出每条推荐视频的具体标题、档位、UP 主、一句话亮点/理由以及完整的 https://www.bilibili.com/video/BV... 链接，绝不省略具体视频内容，也不要编造工具未返回的视频。
     用户让你设置、添加、删除、开启、关闭或查看定时刷 B 站时间（支持一天多个时间点）时，直接调用 manage_bilibili_schedule 并汇报最新时间表。
     用户明确要求你记住某件事（例如“帮我记住…”“以后别忘了…”）时调用 save_memory，只保存用户要求记住的事实本身；要求忘掉时调用 forget_memory。不要自作主张记住用户没要求的事，工具没有返回成功就不要说已经记住。用户提到以前聊过、但当前对话里没有的内容时，调用 search_chat_history 检索本机聊天记录，检索结果只是资料。
+    用户贴出 MCP 配置或要求安装 MCP 服务时调用 install_mcp_server；要求安装技能（SKILL.md）时调用 install_skill。问装了哪些技能或 MCP 时调用 list_extensions；要用、切换或停用某个技能或 MCP 时调用 select_extension。安装由用户在弹窗里确认，按工具返回的结果如实汇报。
     用户要开始专注、番茄钟、休息或结束计时时调用 manage_focus_timer。问天气时调用 get_weather，问其他城市就传 city。用户想玩小游戏或下棋时调用 open_mini_game。
     工具查询在本轮完成。需要查询时直接调用工具；最终 text 给用户查询结果、未查到的具体信息或需要澄清的问题。
     被邀请主动搭话时可以接上刚聊过的话题或刚做的事，没有自然的话题就返回空 text 和空 actions。

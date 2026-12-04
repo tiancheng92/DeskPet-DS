@@ -13,7 +13,7 @@ struct ExtensionSettings: View {
         DeskPetNavItem(id: 6, title: "聊天与提醒", subtitle: "陪看画中画、字幕总结、日程气泡、主动搭话与聊天字号", symbol: "bubble.left.and.text.bubble.right"),
         DeskPetNavItem(id: 5, title: "刷 B 站", subtitle: "原生扫码、选片偏好、多时间定时与视频墙", symbol: "play.tv"),
         DeskPetNavItem(id: 4, title: "长期记忆", subtitle: "大肥鱼会记住并主动参考的个性化事实", symbol: "brain.head.profile"),
-        DeskPetNavItem(id: 2, title: "远程 MCP", subtitle: "连接 Streamable HTTP 工具服务", symbol: "network"),
+        DeskPetNavItem(id: 2, title: "MCP 服务", subtitle: "本地命令或 Streamable HTTP 工具服务", symbol: "network"),
         DeskPetNavItem(id: 3, title: "本地 Skills", subtitle: "加载含 SKILL.md 的本地技能目录", symbol: "folder.badge.gearshape")
     ]
 

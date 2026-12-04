@@ -10,6 +10,8 @@ enum ChatRoute: Equatable, Sendable {
     case summary
     /// Regular DeepSeek conversation with tools.
     case conversation
+    /// A pasted MCP config, installed locally without the model (and without sending its secrets anywhere).
+    case installMCP
 
     static let accountQuery = "查询 DeepSeek 余额和缓存命中率"
 
@@ -18,6 +20,7 @@ enum ChatRoute: Equatable, Sendable {
     ///   - watchingVideo: a subtitled video is being watched, so a bare "总结一下" refers to it.
     static func classify(input: String?, hasAttachments: Bool, summaryVideo: String? = nil, watchingVideo: Bool = false) -> ChatRoute {
         if !hasAttachments, let input {
+            if MCPInstallSpec.isInstallRequest(input) { return .installMCP }
             if CodexUsage.isQuestion(input) { return .energy }
             if input == accountQuery || DeepSeek.isBalanceQuestion(input) { return .balance(includeCache: input == accountQuery) }
         }
@@ -101,12 +104,15 @@ extension DeskPet {
         let route = ChatRoute.classify(input: input, hasAttachments: !attachments.isEmpty, summaryVideo: summaryVideo,
                                        watchingVideo: currentVideo != nil)
         let key = self.key ?? ""
-        guard route == .energy || !key.isEmpty else {
+        guard route == .energy || route == .installMCP || !key.isEmpty else {
             if input != nil { chat.status.stringValue = "点右下角钥匙图标，设置 DeepSeek 密钥" }
             return
         }
         let retrying = input != nil && input == failedInput && userMessageID != nil && attachments.elementsEqual(requestAttachments, by: { $0 === $1 })
+        // The transcript (and later model context) records only which servers were installed, never env values or tokens.
+        let installing = route == .installMCP ? input.flatMap { try? MCPInstallSpec.parse($0) } : nil
         let message = input.map { text in
+            if route == .installMCP { return "安装 MCP 服务" + (installing.map { "：" + $0.map(\.name).joined(separator: "、") } ?? "") }
             guard !attachments.isEmpty else { return text }
             return [text, "附件：" + attachments.map(\.name).joined(separator: "、")].filter { !$0.isEmpty }.joined(separator: "\n")
         }
@@ -139,6 +145,13 @@ extension DeskPet {
                 switch route {
                 case .energy:
                     try await answerEnergy(input: input, id: id)
+                case .installMCP:
+                    chat.status.stringValue = "正在安装 MCP 服务…"
+                    chat.updateThinkingStatus("正在安装 MCP 服务")
+                    let servers = try MCPInstallSpec.parse(input ?? "")
+                    let text = await installMCPServers(servers)
+                    try Task.checkCancellation()
+                    if generation == id { receive(Reply(text: text, action: nil, actions: nil), input: message) }
                 case .balance(let includeCache):
                     try await answerBalance(input: input, includeCache: includeCache, key: key, id: id)
                 case .summary:

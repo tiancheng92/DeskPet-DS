@@ -28,6 +28,10 @@ enum DesktopTool: String, CaseIterable, Sendable {
     case focusTimer = "manage_focus_timer"
     case weather = "get_weather"
     case miniGame = "open_mini_game"
+    case installMCP = "install_mcp_server"
+    case installSkill = "install_skill"
+    case listExtensions = "list_extensions"
+    case selectExtension = "select_extension"
 
     var requiresApproval: Bool {
         self == .createEvent || self == .createReminder
@@ -55,6 +59,10 @@ enum DesktopTool: String, CaseIterable, Sendable {
         case .focusTimer: return "专注计时"
         case .weather: return "天气"
         case .miniGame: return "小游戏"
+        case .installMCP: return "安装 MCP 服务"
+        case .installSkill: return "安装技能"
+        case .listExtensions: return "已安装的技能与 MCP"
+        case .selectExtension: return "选用技能或 MCP"
         }
     }
 
@@ -67,6 +75,9 @@ enum DesktopTool: String, CaseIterable, Sendable {
         case .searchHistory: return "正在翻聊天记录…"
         case .focusTimer: return "正在设置专注计时…"
         case .miniGame: return "正在打开小游戏…"
+        case .installMCP: return "正在安装 MCP 服务…"
+        case .installSkill: return "正在安装技能…"
+        case .selectExtension: return "正在切换技能或 MCP…"
         default: return (requiresApproval ? "正在准备" : (self == .biliScroll ? "正在刷" : "正在查询")) + title + "…"
         }
     }
@@ -76,7 +87,8 @@ enum DesktopTool: String, CaseIterable, Sendable {
         switch self {
         case .balance, .cache: return .archiving
         case .nearby, .biliScroll, .biliSchedule: return .paceSearch
-        case .createEvent, .createReminder, .focusTimer, .miniGame: return nil
+        case .createEvent, .createReminder, .focusTimer, .miniGame, .installMCP, .installSkill, .selectExtension: return nil
+        case .listExtensions: return .archiving
         case .time, .location, .power, .events, .reminders, .codexUsage, .web, .weather: return .busyTyping
         case .saveMemory, .forgetMemory: return .lightRecord
         case .searchHistory: return .archiving
@@ -158,6 +170,26 @@ enum DesktopTool: String, CaseIterable, Sendable {
         case .miniGame:
             description = "为用户打开桌面小游戏：" + MiniGameMode.allCases.map { $0.rawValue + "=" + $0.title }.joined(separator: "，") + "。"
             properties["game"] = ["type": "string", "enum": .array(MiniGameMode.allCases.map { .string($0.rawValue) })]
+        case .installMCP:
+            description = "安装 MCP 服务（本地命令或 HTTP），安装前会弹窗请用户确认。用户贴了配置 JSON 就把原文完整放进 config；用自然语言描述时改填 name 与 command/args/env 或 url。"
+            properties["config"] = ["type": "string", "maxLength": 20000, "description": "用户提供的 MCP 配置 JSON 原文"]
+            properties["name"] = ["type": "string", "maxLength": 40]
+            properties["command"] = ["type": "string", "description": "可执行文件路径或命令名，例如 npx"]
+            properties["args"] = ["type": "array", "items": ["type": "string"]]
+            properties["env"] = ["type": "object", "additionalProperties": ["type": "string"]]
+            properties["url"] = ["type": "string", "description": "Streamable HTTP 服务地址"]
+        case .installSkill:
+            description = "把技能安装到 ~/.agents/skills，安装前会弹窗请用户确认。提供 SKILL.md 全文、它的 HTTPS 链接，或已有的本地技能目录之一。"
+            properties["name"] = ["type": "string", "maxLength": 64, "description": "技能名称；SKILL.md 头部有 name 时可省略"]
+            properties["content"] = ["type": "string", "maxLength": 98304, "description": "SKILL.md 全文"]
+            properties["url"] = ["type": "string", "description": "SKILL.md 的 HTTPS 链接"]
+            properties["path"] = ["type": "string", "description": "本机技能目录路径"]
+        case .listExtensions:
+            description = "列出本机已安装的 MCP 服务和技能（含技能简介），以及当前对话选用的是哪个。"
+        case .selectExtension:
+            description = "按名字为当前对话选用或取消技能、MCP 服务。选用技能会立即返回它的说明，本轮即可照做；MCP 工具从下一句开始可用。"
+            properties["kind"] = ["type": "string", "enum": ["skill", "mcp"]]
+            properties["name"] = ["type": "string", "maxLength": 64, "description": "名称；none 表示取消"]
         }
         var schema: [String: JSONValue] = ["type": "object", "properties": .object(properties), "additionalProperties": false]
         if self == .nearby || self == .web { schema["required"] = ["query"] }
@@ -168,6 +200,7 @@ enum DesktopTool: String, CaseIterable, Sendable {
         if self == .forgetMemory { schema["required"] = ["keyword"] }
         if self == .searchHistory { schema["required"] = ["query"] }
         if self == .miniGame { schema["required"] = ["game"] }
+        if self == .selectExtension { schema["required"] = ["kind", "name"] }
         return (description, .object(schema))
     }
 
@@ -181,7 +214,8 @@ enum DesktopTool: String, CaseIterable, Sendable {
         host: (any DesktopToolHost)? = nil
     ) async throws -> String {
         switch self {
-        case .saveMemory, .forgetMemory, .searchHistory, .focusTimer, .weather, .miniGame:
+        case .saveMemory, .forgetMemory, .searchHistory, .focusTimer, .weather, .miniGame, .installMCP, .installSkill,
+             .listExtensions, .selectExtension:
             return try await assistantCall(args, session: session, store: store, host: host)
         case .codexUsage:
             guard args.isEmpty else { throw ExtensionError("用量工具无需参数。") }

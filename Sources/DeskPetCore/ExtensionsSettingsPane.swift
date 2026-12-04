@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Settings panes 2 「远程 MCP」 and 3 「本地 Skills」 (which one follows `library.tab`).
+/// Settings panes 2 「MCP 服务」 and 3 「本地 Skills」 (which one follows `library.tab`).
 struct ExtensionsSettingsPane: View {
     @ObservedObject var library: ExtensionLibrary
 
@@ -13,14 +13,14 @@ struct ExtensionsSettingsPane: View {
                 if isEmpty {
                     DeskPetEmptyState(
                         symbol: isMCP ? "network" : "folder.badge.gearshape",
-                        title: isMCP ? "还没有配置远程 MCP 服务" : "还没有添加本地技能目录",
-                        message: isMCP ? "点击下方「添加…」填入 Streamable HTTP 服务地址即可接入外部工具。" : "点击下方「添加…」选择包含 SKILL.md 的本地技能文件夹。"
+                        title: isMCP ? "还没有配置 MCP 服务" : "还没有添加本地技能目录",
+                        message: isMCP ? "点击下方「添加…」填入 Streamable HTTP 服务地址，或直接把 MCP 配置 JSON 发到聊天框让大肥鱼安装。" : "点击下方「添加…」选择包含 SKILL.md 的本地技能文件夹，或在聊天里让大肥鱼安装技能。"
                     )
                 } else {
                     List(selection: $library.selected) {
                         if isMCP {
                             ForEach(library.config.servers) { server in
-                                row(server.name, server.endpoint.absoluteString, enabled: server.enabled) {
+                                row(server.name, (server.isStdio ? "本地命令 · " : "") + server.summary, enabled: server.enabled) {
                                     change { config in
                                         if let i = config.servers.firstIndex(where: { $0.id == server.id }) { config.servers[i].enabled.toggle() }
                                     }
@@ -43,7 +43,7 @@ struct ExtensionsSettingsPane: View {
 
             if isMCP && library.isEditingServer {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(library.editingServerID == nil ? "添加远程 MCP 服务" : "编辑远程 MCP 服务")
+                    Text(library.editingServerID == nil ? "添加 HTTP MCP 服务" : "编辑 HTTP MCP 服务")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color(nsColor: ChatPalette.ink))
                     TextField("服务名称", text: $library.serverNameInput)
@@ -111,9 +111,13 @@ struct ExtensionsSettingsPane: View {
     }
 
     private func beginEditServer(_ old: MCPServer?) {
+        if old?.isStdio == true {
+            library.feedback = "本地命令服务请在聊天里重新发送配置来更新，或移除后重装。"
+            return
+        }
         library.editingServerID = old?.id
         library.serverNameInput = old?.name ?? ""
-        library.serverURLInput = old?.endpoint.absoluteString ?? ""
+        library.serverURLInput = old?.endpoint?.absoluteString ?? ""
         library.serverTokenInput = ""
         library.serverClearToken = false
         library.isEditingServer = true
@@ -141,7 +145,7 @@ struct ExtensionsSettingsPane: View {
             }
             library.selected = server.id
             library.isEditingServer = false
-            library.feedback = old == nil ? "已添加远程 MCP 服务「\(label)」。" : "已更新远程 MCP 服务「\(label)」。"
+            library.feedback = old == nil ? "已添加 MCP 服务「\(label)」。" : "已更新 MCP 服务「\(label)」。"
         } catch {
             library.feedback = error.localizedDescription
         }

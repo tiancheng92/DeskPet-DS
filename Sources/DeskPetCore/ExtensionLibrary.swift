@@ -166,7 +166,9 @@ final class ExtensionLibrary: ObservableObject {
         biliScroll = BiliScrollManager(store: store)
         let saved = try store.setting("pet.sizePercent").flatMap { Int(String(decoding: $0, as: UTF8.self)) } ?? 100
         sizePercent = min(200, max(50, saved))
-        config = try store.value(ExtensionConfig.self, for: "extensions.v1") ?? ExtensionConfig()
+        var loadedConfig = try store.value(ExtensionConfig.self, for: "extensions.v1") ?? ExtensionConfig()
+        try Self.registerDefaultSkillFolder(store: store, config: &loadedConfig)
+        config = loadedConfig
         memories = try store.memories()
         affection = try store.value(AffectionState.self, for: "pet.affection.v1") ?? AffectionState()
         hotKeys = try store.value(HotKeyConfig.self, for: "pet.hotkeys.v1") ?? HotKeyConfig()
@@ -334,6 +336,20 @@ final class ExtensionLibrary: ObservableObject {
         try store.set(Data(String(value).utf8), for: "pet.sizePercent")
         sizePercent = value
         sizeChanged?(value)
+    }
+
+    /// `~/.agents/skills` is the default skills folder: created and listed once, so a user who removes it keeps it removed.
+    private static func registerDefaultSkillFolder(store: ChatStore, config: inout ExtensionConfig) throws {
+        let flag = "extensions.defaultSkillFolder.v1"
+        guard try store.setting(flag) == nil else { return }
+        let root = SkillInstaller.defaultRoot
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let path = root.standardizedFileURL.resolvingSymlinksInPath().path
+        if !config.folders.contains(where: { $0.path == path }) {
+            config.folders.append(SkillDirectory(path: path))
+            try store.setValue(config, for: "extensions.v1")
+        }
+        try store.set(Data([1]), for: flag)
     }
 
     func update(_ modify: (inout ExtensionConfig) -> Void) throws {

@@ -30,9 +30,26 @@ extension URLRequest {
 struct MCPServer: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var name: String
-    var endpoint: URL
+    /// Streamable HTTP endpoint; nil for a local stdio server.
+    var endpoint: URL?
     var enabled = true
     var token: String?
+    /// Local stdio server: executable (absolute path or a name looked up on the login shell's PATH) and its arguments.
+    var command: String?
+    var args: [String]?
+    var env: [String: String]?
+
+    var isStdio: Bool { command != nil }
+
+    /// One line for lists: the URL, or the command line.
+    var summary: String {
+        if let command { return ([command] + (args ?? [])).map(Self.shellQuoted).joined(separator: " ") }
+        return endpoint?.absoluteString ?? ""
+    }
+
+    static func shellQuoted(_ word: String) -> String {
+        word.isEmpty || word.contains(where: { $0.isWhitespace || "\"'$`\\".contains($0) }) ? "\"" + word + "\"" : word
+    }
 
     static func isLocalHost(_ host: String) -> Bool {
         let lower = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))

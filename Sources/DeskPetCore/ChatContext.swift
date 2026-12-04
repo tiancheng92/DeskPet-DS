@@ -111,4 +111,8 @@ protocol DesktopToolHost: AnyObject, Sendable {
     func memoriesChanged(saved: String?, forgot: String?)
     func focusTimerTool(action: String, minutes: Int?) -> String
     func openMiniGameTool(_ mode: MiniGameMode) -> String
+    func installMCPServers(_ servers: [MCPServer]) async -> String
+    func installSkill(name: String?, markdown: String?, url: String?, path: String?) async -> String
+    func listExtensions() -> String
+    func selectExtension(kind: String, name: String) -> String
 }
