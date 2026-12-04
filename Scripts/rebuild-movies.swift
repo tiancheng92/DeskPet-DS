@@ -1,6 +1,8 @@
 #!/usr/bin/env swift
 // Rebuilds every 60 fps clip in Art/Movies from the upstream 24 fps HEVC-alpha sources with interpolate-mov,
-// adds return-to-idle tails where playback goes back to idle, and rewrites catalog.json frame counts.
+// adds return-to-idle tails where playback goes back to idle, and rewrites catalog.json frame counts plus each clip's
+// crop: the encoded video covers only `cropX, cropY` (top-left, source pixels, y down) + the movie's own pixel size
+// inside the full `sourceWidth x sourceHeight` source frame.
 //
 // Usage:
 //   swiftc -O -o /tmp/interpolate-mov Scripts/interpolate-mov.swift
@@ -17,6 +19,10 @@ struct Entry: Codable {
     let height: Int
     let top: Int
     let fps: Int?
+    var cropX: Int?
+    var cropY: Int?
+    var sourceWidth: Int?
+    var sourceHeight: Int?
 }
 
 let args = CommandLine.arguments
@@ -93,11 +99,22 @@ guard results.failures.isEmpty else {
     fputs("Failed clips: \(results.failures.joined(separator: ", "))\n", stderr)
     exit(1)
 }
-// RESULT|name|sourceFrames|encodedFrames|srcBytes|outBytes|seconds|fb=..|st=..|tail=..|tailfb=..
+// RESULT|name|sourceFrames|encodedFrames|srcBytes|outBytes|seconds|fb=..|st=..|tail=..|tailfb=..|src=W,H|crop=x,y,w,h
+func tagged(_ fields: [Substring], _ tag: String) -> [Int]? {
+    fields.first { $0.hasPrefix(tag + "=") }.map { $0.dropFirst(tag.count + 1).split(separator: ",").compactMap { Int($0) } }
+}
 for index in catalog.indices {
     guard let line = results.lines[catalog[index].name] else { continue }
     let fields = line.split(separator: "|")
     if fields.count > 3, let encoded = Int(fields[3]) { catalog[index].frames = encoded }
+    guard let crop = tagged(fields, "crop"), crop.count == 4, let src = tagged(fields, "src"), src.count == 2 else {
+        fputs("No crop/src in result for \(catalog[index].name): \(line)\n", stderr)
+        exit(1)
+    }
+    catalog[index].cropX = crop[0]
+    catalog[index].cropY = crop[1]
+    catalog[index].sourceWidth = src[0]
+    catalog[index].sourceHeight = src[1]
 }
 // Keep the one-entry-per-line layout of the shipped catalog.
 let encoder = JSONEncoder()
@@ -110,7 +127,8 @@ let rows = try catalog.map { entry -> String in
         ("group", String(decoding: try encoder.encode(entry.group), as: UTF8.self)),
         ("frames", "\(entry.frames)"), ("width", "\(entry.width)"), ("height", "\(entry.height)"),
         ("top", "\(entry.top)"), ("fps", "\(fps)")
-    ]
+    ] + [("cropX", entry.cropX), ("cropY", entry.cropY), ("sourceWidth", entry.sourceWidth), ("sourceHeight", entry.sourceHeight)]
+        .compactMap { key, value in value.map { (key, "\($0)") } }
     return "  {" + pairs.map { "\"\($0.0)\": \($0.1)" }.joined(separator: ", ") + "}"
 }
 try ("[\n" + rows.joined(separator: ",\n") + "\n]\n").write(to: outputDir.appendingPathComponent("catalog.json"),
