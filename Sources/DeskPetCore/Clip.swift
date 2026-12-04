@@ -776,6 +776,13 @@ final class Clip {
     private var metalExitPrimed = false
     private var metalCache: [Int: MetalFrameBuffer] = [:]
     private var metalCacheBytes = 0
+    /// First frames of an interaction clip (click / grab / landing), decoded ahead as cropped copies so the reaction
+    /// starts on the very next display-link tick instead of waiting 18–98 ms for the movie to open and decode.
+    private var headCache: [Int: MetalFrameBuffer] = [:]
+    private var headWarm: CancelFlag?
+    private var headCount = 0
+    private var headStreamPrimed = false
+    var hasHead: Bool { !headCache.isEmpty }
     private var metalWarm: CancelFlag?
     /// Set when a warm pass produced nothing (unreadable range) so playback does not retry it every tick.
     private var metalWarmFailed = false
@@ -882,6 +889,7 @@ final class Clip {
 
     func stopStreaming() {
         clearLowRateCache()
+        headStreamPrimed = false
         releaseDecoder()
         releaseMetalDecoder()
         prefetcher.stop()
@@ -909,6 +917,31 @@ final class Clip {
     /// Decodes `cachedRange` (walk stride loop / wake perch breathing) in one sequential pass on a background
     /// queue, keeping tight alpha crops so looping and backward (pendulum) playback never re-seeks the HEVC
     /// stream. Until it lands, playback streams from the lookahead decoder. Call as soon as a walk/perch is planned.
+    /// Decodes the first `count` frames in the background (utility QoS) and keeps them until memory pressure.
+    func warmHead(frames count: Int) {
+        guard headCache.isEmpty, headWarm == nil, count > 0, info.frames > 0 else { return }
+        let flag = CancelFlag()
+        headWarm = flag
+        let range = 0...(min(count, info.frames) - 1)
+        headCount = range.count
+        let url = self.url, fps = clipFPS, cropCache = self.cropCache, placement = self.placement
+        Self.warmQueue.async { [weak self] in
+            let frames = Self.decodeCroppedRange(url: url, fps: fps, range: range, byteBudget: 8 * 1024 * 1024,
+                                                 cropCache: cropCache, placement: placement, cancelled: flag)
+            Task { @MainActor [weak self] in
+                guard let self, self.headWarm === flag else { return }
+                self.headWarm = nil
+                if !flag.isCancelled { self.headCache = frames }
+            }
+        }
+    }
+
+    /// Starts the stream right after the head cache, so playback continues seamlessly once the head runs out.
+    func primeAfterHead() {
+        headStreamPrimed = true
+        metalPrefetcher.prefetch(after: headCount - 1, stride: 1)
+    }
+
     func warmMetalCache() {
         guard let cachedRange, metalCache.isEmpty, metalWarm == nil, !metalWarmFailed else { return }
         let flag = CancelFlag()
@@ -996,6 +1029,10 @@ final class Clip {
             index = lookahead.quantized(requested, quantum: quantum)
             if lastMetalSample == index, lastMetalBuffer != nil, let frame = lastMetalFrame { return frame }
             if let cached = lowRateCache[index] { return showMetal(cached, for: index) }
+        }
+        if let head = headCache[index] {
+            if !headStreamPrimed { primeAfterHead() }
+            return showMetal(head, for: index)
         }
         if let cached = metalCache[index] {
             if !metalExitPrimed, let exit = cachedRangeExit {
@@ -1097,6 +1134,9 @@ final class Clip {
         cachedSamples.removeAll(keepingCapacity: false)
         masks.removeAll(keepingCapacity: false)
         guard !keepingLoop else { return }
+        headWarm?.cancel()
+        headWarm = nil
+        headCache.removeAll(keepingCapacity: false)
         metalWarm?.cancel()
         metalWarm = nil
         metalWarmFailed = false

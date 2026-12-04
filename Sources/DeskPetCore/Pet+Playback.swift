@@ -59,7 +59,9 @@ extension Pet {
 
     func react(_ action: Activity, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard let clip = loadClip(action) else { return }
-        if metalView != nil { clip.prefetchMetalStart() } else { clip.prefetchStart() }
+        if metalView == nil { clip.prefetchStart() }
+        else if clip.hasHead { clip.primeAfterHead() } // frame 0 is already in memory; open the stream after it
+        else { clip.prefetchMetalStart() }
         activeReaction = (action, clip, now, false)
         if metalView != nil { firstFrameHold = (ObjectIdentifier(clip), now) }
         idleStartPrimed = false

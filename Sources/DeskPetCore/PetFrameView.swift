@@ -30,6 +30,8 @@ final class PetFrameView: NSView {
         let image = CALayer()
         let glow = CALayer()
         let glowMask = CALayer()
+        /// Geometry last applied, so steady playback (most frames) only swaps `contents` in the commit.
+        var placed: (transform: Transform, opacity: CGFloat)?
 
         init() {
             for layer in [container, image, glow, glowMask] {
@@ -48,6 +50,7 @@ final class PetFrameView: NSView {
             image.contents = nil
             glowMask.contents = nil
             container.isHidden = true
+            placed = nil
         }
     }
 
@@ -150,6 +153,12 @@ final class PetFrameView: NSView {
     /// Same placement as the former Metal vertex math: the canvas rect is laid out around the sprite position, then
     /// scaled (x/y) and rotated about that position.
     private func place(_ stack: FrameStack, contents: IOSurface, transform t: Transform, opacity: CGFloat, glow: CGFloat) {
+        if let placed = stack.placed, placed.transform == t, placed.opacity == opacity, !stack.container.isHidden {
+            // Same placement as the previous frame: only the image changes (the common case while a clip plays).
+            if stack.image.contents as AnyObject? !== contents { stack.image.contents = contents }
+            if glow > 0.001, stack.glowMask.contents as AnyObject? !== contents { stack.glowMask.contents = contents }
+            return
+        }
         let pw = t.panelSize.width, ph = t.panelSize.height
         let cw = t.canvasSize.width, ch = t.canvasSize.height
         let rect = t.canvasRect
@@ -166,6 +175,7 @@ final class PetFrameView: NSView {
         container.opacity = Float(max(0, min(1, opacity)))
         stack.image.frame = container.bounds
         stack.image.contents = contents
+        stack.placed = (t, opacity)
         if glow > 0.001 {
             stack.glow.isHidden = false
             stack.glow.frame = container.bounds

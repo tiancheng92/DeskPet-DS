@@ -15,6 +15,11 @@ extension Pet {
                 spawnCatchScore(score)
             }
             throwState.dragHome = perchState.homeBeforeWatching ?? panel.frame.origin
+            if !scoredGrab {
+                // Instant tactile answer on mouse-down; the click reaction (with its own squash) follows on mouse-up.
+                squashStarted = now
+                squashDepth = SquashStretch.pressDepth
+            }
             motion.grab(at: panel.frame.origin, now: now)
             if perchState.homeBeforeWatching == nil && activity != .think { play(.idle) }
         }

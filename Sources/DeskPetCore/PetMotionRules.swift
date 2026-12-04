@@ -92,6 +92,8 @@ enum SquashStretch {
     /// Frame rate stays boosted slightly longer than the visible squash.
     static let boostWindow = 0.25
     static let clickDepth = 0.45
+    /// Gentle squash the moment the pet is pressed, so a click feels answered before the reaction clip starts.
+    static let pressDepth = 0.16
     static let landingThreshold: CGFloat = 300
 
     /// Vertical scale `elapsed` seconds after a squash started: ease-in compress then back-out overshoot.

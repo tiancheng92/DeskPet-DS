@@ -283,8 +283,6 @@ final class Pet {
         didSet {
             if let old = oldValue, old.clip !== activeReaction?.clip && old.clip !== currentClip {
                 old.clip.stopStreaming()
-                // Keep pinned interaction clips primed at frame 0 for the next grab / landing.
-                if metalView != nil, pinnedClips[old.action] === old.clip { old.clip.prefetchMetalStart() }
             }
             if oldValue != nil && activeReaction == nil && activity == .idle && !perchState.perchedPose
                 && walk == nil && blinkTravel == nil && perchState.windowTravel == nil {
@@ -305,9 +303,15 @@ final class Pet {
     // Small LRU pool for frequent interactive/companion clips (lift, shy, impact, waitForFood, etc.) so user interactions never stall on disk open.
     var clipLRU: [(action: Activity, clip: Clip)] = []
     static let maxCachedClips = 3
-    /// Interaction clips that must start instantly (grab, hard landing, squash): created at launch, primed at frame 0
-    /// and never evicted by the small LRU, so throwing the pet never waits on opening a movie.
-    static let pinnedActions: [Activity] = [.lift, .impact, .gravitySquash]
+    /// Interaction clips that must start instantly — grab, hard landing, squash and every click / rapid-poke reaction:
+    /// created at launch with their first frames decoded ahead (`Clip.warmHead`), never evicted by the small LRU.
+    static let pinnedActions: [Activity] = {
+        var list: [Activity] = [.lift, .impact, .gravitySquash, .shy]
+        for action in Activity.clicks + [.pout, .startled, .tail, .overheadSmash] where !list.contains(action) { list.append(action) }
+        return list
+    }()
+    /// Frames of each pinned clip kept ready (~133 ms at 60 fps: enough for the stream to open and catch up).
+    static let pinnedHeadFrames = 8
     var pinnedClips: [Activity: Clip] = [:]
     var currentClip: Clip
     var desktop = PetDesktop(displays: [])
@@ -461,17 +465,16 @@ final class Pet {
         play(.idle)
         if metalView != nil {
             for action in Self.pinnedActions {
-                if let clip = try? Clip(action) {
-                    pinnedClips[action] = clip
-                    clip.prefetchMetalStart()
-                }
+                if let clip = try? Clip(action) { pinnedClips[action] = clip }
             }
             // Warm the walk stride and perch breathing loops shortly after launch (utility QoS), so even the first run
             // or perch wraps its loop from memory instead of reopening the decoder mid-stride.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.walkClip.warmMetalCache()
-                    self?.wakeClip.warmMetalCache()
+                    guard let self else { return }
+                    self.walkClip.warmMetalCache()
+                    self.wakeClip.warmMetalCache()
+                    for clip in self.pinnedClips.values { clip.warmHead(frames: Self.pinnedHeadFrames) }
                 }
             }
         }
