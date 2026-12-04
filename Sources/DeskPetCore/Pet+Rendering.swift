@@ -98,9 +98,9 @@ extension Pet {
 
     private func drawMetal(
         _ frame: MetalFrame,
-        transform: MetalPetView.Transform,
-        blendFrom: (pixelBuffer: CVPixelBuffer, transform: MetalPetView.Transform, weight: Float)? = nil,
-        in metalView: MetalPetView
+        transform: PetFrameView.Transform,
+        blendFrom: (pixelBuffer: CVPixelBuffer, transform: PetFrameView.Transform, weight: Float)? = nil,
+        in metalView: PetFrameView
     ) -> Bool {
         var placed = transform
         placed.canvasRect = frame.canvasRect
@@ -137,7 +137,7 @@ extension Pet {
             if clip.frameInCanvas != displayedCanvasRect || panel.frame.size != lastLayoutPanelSize {
                 layoutSprite(for: clip.frameInCanvas)
             }
-            var transform = MetalPetView.Transform(
+            var transform = PetFrameView.Transform(
                 panelSize: panel.frame.size,
                 canvasRect: clip.frameInCanvas,
                 canvasSize: Clip.canvas,
@@ -201,7 +201,7 @@ extension Pet {
                         clipCrossfade = fade
                         activeFade = fade
                     }
-                    var blendFrom: (pixelBuffer: CVPixelBuffer, transform: MetalPetView.Transform, weight: Float)?
+                    var blendFrom: (pixelBuffer: CVPixelBuffer, transform: PetFrameView.Transform, weight: Float)?
                     if let fade = activeFade {
                         let u = max(0, min(1, (now - fade.started) / fade.duration))
                         let eased = u * u * (3 - 2 * u)

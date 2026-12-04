@@ -50,6 +50,21 @@ struct PlaybackLookahead: Equatable, Sendable {
         return raw == previousRaw ? raw : current
     }
 
+    /// Low display-link rates (sleep at 12 Hz, system rest at 4 Hz) advance a 60 fps loop by `stride` samples per
+    /// tick. From this stride on, a looping clip's shown frames are quantized to a fixed grid and cached, so after
+    /// one pass the loop plays from memory and the decoder can stop.
+    static let lowRateMinimumStride = 3
+
+    /// Sample on the low-rate grid for `index`. With 601 samples and a stride of 5 an unquantized loop would visit a
+    /// different set of samples on every pass (gcd(5, 601) = 1) and never become cacheable.
+    func quantized(_ index: Int, quantum: Int) -> Int {
+        guard quantum > 1, let wrapped = normalized(index) else { return index }
+        return (wrapped / quantum) * quantum
+    }
+
+    /// Number of distinct grid samples one pass of the loop shows.
+    func gridCount(quantum: Int) -> Int { quantum > 1 ? (sampleCount + quantum - 1) / quantum : sampleCount }
+
     /// How far (in samples) a lookup may drift from the requested sample: half a stride, at least one sample.
     static func tolerance(stride: Int) -> Int { max(1, stride / 2) }
 

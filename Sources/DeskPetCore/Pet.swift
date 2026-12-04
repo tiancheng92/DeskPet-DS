@@ -107,15 +107,15 @@ final class Pet {
 
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let view = CharacterView(frame: .zero)
-    let metalView: MetalPetView?
-    var lastMetalDraw: (clip: ObjectIdentifier, sample: Int, transform: MetalPetView.Transform)?
+    let metalView: PetFrameView?
+    var lastMetalDraw: (clip: ObjectIdentifier, sample: Int, transform: PetFrameView.Transform)?
     /// The frame currently on the Metal layer, whatever clip it came from. While a newly requested frame is still
     /// being decoded it is redrawn under the *current* transform, so a mid-blink stretch / glow / fade (or an old
     /// squash, flip or position) never lingers on screen as a grey ghost.
     var lastShownMetalFrame: (clip: ObjectIdentifier, sample: Int, frame: MetalFrame)?
     /// Short Metal GPU crossfade between the outgoing clip's last shown frame and the incoming clip so
     /// transitions back to `idle` (including interrupted/looping clips like `walk`, `wake`, `think`, `lift`) never pop.
-    var clipCrossfade: (fromFrame: MetalFrame, fromTransform: MetalPetView.Transform, toClip: ObjectIdentifier, started: TimeInterval, duration: TimeInterval)?
+    var clipCrossfade: (fromFrame: MetalFrame, fromTransform: PetFrameView.Transform, toClip: ObjectIdentifier, started: TimeInterval, duration: TimeInterval)?
     /// SpriteKit keeps rendering until this uptime so it presents a clean frame (sprite hidden / last overlay gone)
     /// before pausing; a paused `SKView` otherwise freezes whatever it drew last on top of the Metal layer.
     var skClearUntil: TimeInterval = -.infinity
@@ -200,6 +200,7 @@ final class Pet {
     }
 
     func handleMemoryPressure() {
+        currentClip.purgeLowRateCache()
         if currentClip !== walkClip { walkClip.evictCache() }
         if currentClip !== wakeClip { wakeClip.evictCache() }
         idleClip.evictMasks()
@@ -386,7 +387,7 @@ final class Pet {
         currentClip = idleClip
         walkClip = try Clip(.walk)
         wakeClip = (try? Clip(.wake)) ?? idleClip
-        metalView = useMetalZeroCopy ? MetalPetView.make() : nil
+        metalView = useMetalZeroCopy ? PetFrameView.make() : nil
         reduceMotionObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,

@@ -108,3 +108,37 @@ struct PlaybackStrideDebounceTests {
         #expect(PlaybackLookahead.settledStride(raw: 3, previousRaw: 5, current: 5) == 3)
     }
 }
+
+@Suite("Low-rate loop cache and video placement")
+struct LowRateAndPlacementTests {
+    @Test func lowRateGridIsStableAcrossLoopPasses() {
+        let rules = PlaybackLookahead(sampleCount: 601, loop: true)
+        // Sleep at 12 Hz on a 60 fps loop advances 5 samples per tick; gcd(5, 601) = 1, so unquantized passes differ.
+        var visited = Set<Int>()
+        var sample = 0
+        for _ in 0..<(121 * 6) { visited.insert(rules.quantized(sample, quantum: 5)); sample += 5 }
+        #expect(visited.count == rules.gridCount(quantum: 5))
+        #expect(rules.gridCount(quantum: 5) == 121)
+        #expect(visited.allSatisfy { $0 % 5 == 0 && $0 < 601 })
+        #expect(rules.quantized(604, quantum: 5) == 0)   // wraps first
+        #expect(rules.quantized(7, quantum: 1) == 7)
+        #expect(PlaybackLookahead.lowRateMinimumStride == 3)
+    }
+
+    @Test func placementMapsCroppedVideoIntoSourceFrame() {
+        let cropped = VideoPlacement(originX: 190, originY: 40, sourceWidth: 640, sourceHeight: 360)
+        let placed = cropped.place(CropBox(x: 10, y: 5, w: 100, h: 200), bufferWidth: 252, bufferHeight: 296)
+        #expect(placed.crop.x == 200 && placed.crop.y == 45 && placed.crop.w == 100 && placed.crop.h == 200)
+        #expect(placed.fullWidth == 640 && placed.fullHeight == 360)
+        // Full-frame movies (no catalog crop fields) keep their own size: identical to the previous behaviour.
+        let full = VideoPlacement.identity.place(CropBox(x: 3, y: 4, w: 5, h: 6), bufferWidth: 640, bufferHeight: 360)
+        #expect(full.crop.x == 3 && full.crop.y == 4 && full.fullWidth == 640 && full.fullHeight == 360)
+    }
+
+    @Test func catalogCropFieldsAreOptional() throws {
+        let legacy = try JSONDecoder().decode(MovieInfo.self, from: Data(#"{"id":"idle","name":"a","group":"g","frames":601,"width":320,"height":180,"top":20,"fps":60}"#.utf8))
+        #expect(legacy.placement == .identity)
+        let cropped = try JSONDecoder().decode(MovieInfo.self, from: Data(#"{"id":"idle","name":"a","group":"g","frames":601,"width":320,"height":180,"top":20,"fps":60,"cropX":190,"cropY":40,"sourceWidth":640,"sourceHeight":360}"#.utf8))
+        #expect(cropped.placement == VideoPlacement(originX: 190, originY: 40, sourceWidth: 640, sourceHeight: 360))
+    }
+}

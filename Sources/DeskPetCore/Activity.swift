@@ -34,6 +34,13 @@ struct MovieInfo: Decodable, Sendable {
     let id, name, group: String
     let frames, width, height, top: Int
     let fps: Int?
+    /// Where the encoded video sits inside the full source frame (source pixels, y down). Movies cropped to the
+    /// character's union bounds carry these; full-frame movies omit them.
+    let cropX, cropY, sourceWidth, sourceHeight: Int?
+
+    var placement: VideoPlacement {
+        VideoPlacement(originX: cropX ?? 0, originY: cropY ?? 0, sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+    }
 
     var effectiveFPS: Int { max(1, fps ?? Clip.movieFPS) }
 }
