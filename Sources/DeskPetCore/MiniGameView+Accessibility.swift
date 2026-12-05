@@ -100,12 +100,17 @@ extension MiniGameView {
         case .restart: return "重开"
         case .exit: return "退出小游戏（Esc）"
         case .resume: return owner.overlayResumeText
+        case .table: return "球桌。" + (owner.pool?.statusText ?? "") + "。移动指针瞄准，按住蓄力，松开出杆"
+        case .spin: return "击球点：" + (owner.pool?.tipText ?? "中杆") + "，拖动选择加塞"
+        case .level: return "大肥鱼难度：" + (owner.pool?.level.title ?? "") + "，点按切换"
+        case .dice: return MiniGameDescriptions.flightDie(owner.flight, shown: owner.flightShownDie?.value, busy: owner.flightBusy)
         case .cell(let index):
             switch owner.mode {
             case .tic: return MiniGameDescriptions.ticCell(owner.ticBoard, index: index, hint: owner.ticHint)
             case .reversi: return MiniGameDescriptions.reversiCell(owner.reversi, index: index, hint: owner.reversiHint)
             case .gomoku: return MiniGameDescriptions.gomokuCell(owner.gomoku, index: index, hint: owner.gomokuHint)
-            case .shore, .snake: return ""
+            case .flight: return MiniGameDescriptions.flightPlane(owner.flight, plane: index, selectable: owner.flightSelectable.contains(index), hint: owner.flightHint)
+            case .shore, .snake, .eightBall, .nineBall: return ""
             }
         }
     }

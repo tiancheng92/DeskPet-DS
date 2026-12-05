@@ -15,6 +15,8 @@ final class MiniGameView: NSView {
     private(set) var footerRect: CGRect = .zero
     private(set) var hovered: GameHitTarget?
     private var accessibilityCache: [GameHitTarget: MiniGameAccessibilityElement] = [:]
+    /// Pool balls (and shadows) as layers while they roll, so moving them doesn't repaint the view.
+    var poolBallLayers: [Int: (ball: CALayer, shadow: CALayer)] = [:]
     private lazy var summaryElement = MiniGameSummaryElement(view: self)
 
     /// VoiceOver children: the state summary, then one element per live hit target.
@@ -62,8 +64,19 @@ final class MiniGameView: NSView {
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if let hit = targetAt(pt) {
-            owner?.handleClick(hit)
+            if hit == .table || hit == .spin { owner?.poolPointerDown(hit, at: pt) }
+            else { owner?.handleClick(hit) }
         }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard owner?.mode.isPool == true else { return }
+        owner?.poolPointerDragged(convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard owner?.mode.isPool == true else { return }
+        owner?.poolPointerUp(convert(event.locationInWindow, from: nil))
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -100,6 +113,7 @@ final class MiniGameView: NSView {
         if let r = headerLayout.pauseRect, !owner.isActionGameEnded {
             next.append((.pause, r))
         }
+        if let levelRect = headerLayout.levelRect { next.append((.level, levelRect)) }
         next.append((.restart, headerLayout.restartRect))
         next.append((.exit, headerLayout.exitRect))
 
@@ -123,6 +137,15 @@ final class MiniGameView: NSView {
             for (i, r) in gomokuCellRects().enumerated() {
                 next.append((.cell(i), r))
             }
+        case .flight:
+            next.append((.dice, flightDiceRect()))
+            for (i, r) in flightPieceRects().enumerated() {
+                next.append((.cell(i), r))
+            }
+        case .eightBall, .nineBall:
+            let pool = poolLayout()
+            next.append((.spin, pool.spin.insetBy(dx: -6, dy: -6)))
+            next.append((.table, pool.outer))
         case .shore, .snake:
             break
         }
@@ -135,16 +158,26 @@ final class MiniGameView: NSView {
     // MARK: - Fonts & Theme
 
     func gameFont(size: CGFloat) -> NSFont {
-        NSFontManager.shared.convert(.speechBubbleText, toSize: size)
+        if let font = Self.fontCache[size] { return font }
+        let font = NSFontManager.shared.convert(.speechBubbleText, toSize: size)
+        Self.fontCache[size] = font
+        return font
     }
+
+    private static var fontCache: [CGFloat: NSFont] = [:]
 
     struct HeaderLayout {
         let titleRect: CGRect
         let scoreRect: CGRect
         let toolsRect: CGRect
         let pauseRect: CGRect?
+        let levelRect: CGRect?
         let restartRect: CGRect
         let exitRect: CGRect
+    }
+
+    func levelTitle(owner: MiniGames) -> String? {
+        owner.pool.map { "难度·" + $0.level.title }
     }
 
     func textSize(_ string: String, font: NSFont) -> CGSize {
@@ -162,6 +195,8 @@ final class MiniGameView: NSView {
         let pauseTitle = owner.paused ? "继续" : "暂停"
         let pauseSz = textSize(pauseTitle, font: btnFont)
         let restartSz = textSize("重开", font: btnFont)
+        let levelSz = levelTitle(owner: owner).map { textSize($0, font: btnFont) }
+        let levelBtnW = levelSz.map { $0.width + 14 } ?? 0
         let exitSz = textSize("退出", font: btnFont)
 
         let titleW = titleSz.width + 18
@@ -174,7 +209,7 @@ final class MiniGameView: NSView {
         let restartBtnW = restartSz.width + 14
         let exitBtnW = exitSz.width + 14
         let btnH: CGFloat = max(24, restartSz.height + 6)
-        let toolsW = 4 + (showPause ? pauseBtnW + 2 : 0) + restartBtnW + 2 + exitBtnW
+        let toolsW = 4 + (showPause ? pauseBtnW + 2 : 0) + (levelBtnW > 0 ? levelBtnW + 2 : 0) + restartBtnW + 2 + exitBtnW
         let toolsH = btnH + 4
 
         let gap: CGFloat = 5
@@ -195,6 +230,11 @@ final class MiniGameView: NSView {
         } else {
             pauseRect = nil
         }
+        var levelRect: CGRect?
+        if levelBtnW > 0 {
+            levelRect = CGRect(x: bx, y: by, width: levelBtnW, height: btnH)
+            bx += levelBtnW + 2
+        }
         let restartRect = CGRect(x: bx, y: by, width: restartBtnW, height: btnH)
         bx += restartBtnW + 2
         let exitRect = CGRect(x: bx, y: by, width: exitBtnW, height: btnH)
@@ -204,6 +244,7 @@ final class MiniGameView: NSView {
             scoreRect: scoreRect,
             toolsRect: toolsRect,
             pauseRect: pauseRect,
+            levelRect: levelRect,
             restartRect: restartRect,
             exitRect: exitRect
         )
@@ -297,10 +338,15 @@ final class MiniGameView: NSView {
                 drawReversi(ctx: ctx, owner: owner)
             case .gomoku:
                 drawGomoku(ctx: ctx, owner: owner)
+            case .flight:
+                drawFlight(ctx: ctx, owner: owner)
+            case .eightBall, .nineBall:
+                drawPool(ctx: ctx, owner: owner)
             }
 
-            drawHeader(ctx: ctx, owner: owner)
-            drawFooter(ctx: ctx, owner: owner)
+            // Partial redraws (pool balls rolling) skip the text they don't touch.
+            if needsToDraw(headerRect) { drawHeader(ctx: ctx, owner: owner) }
+            if needsToDraw(footerRect) { drawFooter(ctx: ctx, owner: owner) }
             if owner.showsOverlay {
                 drawOverlay(ctx: ctx, owner: owner)
             }
@@ -365,6 +411,9 @@ final class MiniGameView: NSView {
 
         if let pauseRect = layout.pauseRect {
             drawToolButton(ctx: ctx, title: owner.paused ? "继续" : "暂停", target: .pause, rect: pauseRect, font: btnFont, disabled: owner.isActionGameEnded)
+        }
+        if let levelRect = layout.levelRect, let title = levelTitle(owner: owner) {
+            drawToolButton(ctx: ctx, title: title, target: .level, rect: levelRect, font: btnFont)
         }
         drawToolButton(ctx: ctx, title: "重开", target: .restart, rect: layout.restartRect, font: btnFont)
         drawToolButton(ctx: ctx, title: "退出", target: .exit, rect: layout.exitRect, font: btnFont)

@@ -36,6 +36,12 @@ struct MiniGameStats: Codable, Equatable, Sendable {
     var gomokuWins = 0
     var gomokuLosses = 0
     var gomokuDraws = 0
+    var flightWins = 0
+    var flightLosses = 0
+    var eightBallWins = 0
+    var eightBallLosses = 0
+    var nineBallWins = 0
+    var nineBallLosses = 0
     var lastRewardDay = ""
     var todayRewardCount = 0
 
@@ -75,6 +81,12 @@ struct MiniGameStats: Codable, Equatable, Sendable {
             if draw { reversiDraws += 1 } else if playerWon { reversiWins += 1 } else { reversiLosses += 1 }
         case .gomoku:
             if draw { gomokuDraws += 1 } else if playerWon { gomokuWins += 1 } else { gomokuLosses += 1 }
+        case .flight:
+            if playerWon { flightWins += 1 } else { flightLosses += 1 }
+        case .eightBall:
+            if playerWon { eightBallWins += 1 } else { eightBallLosses += 1 }
+        case .nineBall:
+            if playerWon { nineBallWins += 1 } else { nineBallLosses += 1 }
         default:
             return false
         }
@@ -96,11 +108,47 @@ struct MiniGameStats: Codable, Equatable, Sendable {
         case .gomoku:
             let total = gomokuWins + gomokuLosses + gomokuDraws
             return total > 0 ? "战绩 \(gomokuWins)胜 \(gomokuLosses)负 \(gomokuDraws)平" : nil
+        case .flight:
+            return flightWins + flightLosses > 0 ? "战绩 \(flightWins)胜 \(flightLosses)负" : nil
+        case .eightBall:
+            return eightBallWins + eightBallLosses > 0 ? "战绩 \(eightBallWins)胜 \(eightBallLosses)负" : nil
+        case .nineBall:
+            return nineBallWins + nineBallLosses > 0 ? "战绩 \(nineBallWins)胜 \(nineBallLosses)负" : nil
         }
     }
 
     var totalWinsAndClears: Int {
         shoreClears + ticWins + reversiWins + gomokuWins
+    }
+}
+
+extension MiniGameStats {
+    /// Missing keys keep their defaults, so stats saved before a game existed (or a counter was added) still load
+    /// instead of failing to decode and resetting every record.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func load(_ key: CodingKeys, _ value: inout Int) throws { value = try c.decodeIfPresent(Int.self, forKey: key) ?? value }
+        try load(.shoreBestRice, &shoreBestRice)
+        try load(.shoreClears, &shoreClears)
+        try load(.snakeBestLength, &snakeBestLength)
+        try load(.ticWins, &ticWins)
+        try load(.ticLosses, &ticLosses)
+        try load(.ticDraws, &ticDraws)
+        try load(.reversiWins, &reversiWins)
+        try load(.reversiLosses, &reversiLosses)
+        try load(.reversiDraws, &reversiDraws)
+        try load(.gomokuWins, &gomokuWins)
+        try load(.gomokuLosses, &gomokuLosses)
+        try load(.gomokuDraws, &gomokuDraws)
+        try load(.flightWins, &flightWins)
+        try load(.flightLosses, &flightLosses)
+        try load(.eightBallWins, &eightBallWins)
+        try load(.eightBallLosses, &eightBallLosses)
+        try load(.nineBallWins, &nineBallWins)
+        try load(.nineBallLosses, &nineBallLosses)
+        try load(.todayRewardCount, &todayRewardCount)
+        lastRewardDay = try c.decodeIfPresent(String.self, forKey: .lastRewardDay) ?? lastRewardDay
     }
 }
 

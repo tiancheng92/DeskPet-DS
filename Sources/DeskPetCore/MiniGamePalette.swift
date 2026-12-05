@@ -124,6 +124,25 @@ enum MiniGamePalette {
         static let starPoint = pair(light: 0x9B794A, dark: 0xC2A37C)
     }
 
+    enum Flight {
+        static let frameFill = pair(light: 0xEAF3FF, dark: 0x1D2C40)
+        static let frameShadow = pair(light: 0x91AAD0, dark: 0x0E1622)
+        static let field = pair(light: 0xF8FBFF, dark: 0x24354B)
+        /// Ring and lane colours by board colour index: blue (player), mint, coral (whale), butter.
+        static let cells = [pair(light: 0x8FC3F2, dark: 0x3C6E9E), pair(light: 0x9EDCC6, dark: 0x3B7A66),
+                            pair(light: 0xF4A9A0, dark: 0x9A544D), pair(light: 0xF6D98C, dark: 0x8C7637)]
+        static let cellsSoft = [pair(light: 0xD3E8FB, dark: 0x2D4A69), pair(light: 0xD6F1E7, dark: 0x2D5649),
+                                pair(light: 0xFBDCD7, dark: 0x6A3D39), pair(light: 0xFBEFC9, dark: 0x5E5129)]
+        static let goal = pair(light: 0xFFF4D6, dark: 0x5B4E2E)
+        static let player = rgb(0x4F8FD8)
+        static let whale = rgb(0xEC7F74)
+        static let selectable = rgb(0xFFD25C)
+        static let hint = rgb(0x6CD39A)
+        static let dieFace = NSColor.white
+        static let diePip = rgb(0x374E7D)
+        static let dieHover = pair(light: 0xDDE8FB, dark: 0x304B6B)
+    }
+
     enum Disc {
         static let shadow = rgb(0x436C6B, alpha: 0.45)
         static let black = [rgb(0x52617A), rgb(0x182436)]

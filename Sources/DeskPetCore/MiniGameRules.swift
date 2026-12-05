@@ -587,4 +587,22 @@ enum MiniGameDescriptions {
         if hint == index { parts.append("大肥鱼建议") }
         return parts.joined(separator: "，")
     }
+
+    static func flightPlane(_ game: FlightChess, plane: Int, selectable: Bool, hint: Int?) -> String {
+        var parts = ["你的第 \(plane + 1) 架饭碗飞机"]
+        let p = game.progress[FlightChess.player][plane]
+        if p < 0 { parts.append("在机库") }
+        else if p == FlightChess.goal { parts.append("已到家") }
+        else if p > FlightChess.ringSteps { parts.append("回家路第 \(p - FlightChess.ringSteps) 格，离终点 \(FlightChess.goal - p) 步") }
+        else { parts.append("航线第 \(p + 1) 格，离终点 \(FlightChess.goal - p) 步") }
+        if selectable { parts.append("可以走") }
+        if hint == plane { parts.append("大肥鱼建议") }
+        return parts.joined(separator: "，")
+    }
+
+    static func flightDie(_ game: FlightChess, shown: Int?, busy: Bool) -> String {
+        if game.winner != nil { return "骰子，对局已结束" }
+        if game.turn == FlightChess.player && game.die == nil && !busy { return "骰子，按下掷骰（空格）" + (shown.map { "，上次 \($0) 点" } ?? "") }
+        return "骰子" + (shown.map { "，\($0) 点" } ?? "")
+    }
 }

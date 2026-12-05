@@ -9,9 +9,15 @@ enum MiniGameMode: String, CaseIterable, Sendable {
     case snake
     case reversi
     case gomoku
+    case flight
+    case eightBall
+    case nineBall
 
     var title: String {
         switch self {
+        case .flight: return "飞行棋"
+        case .eightBall: return "黑八"
+        case .nineBall: return "九球"
         case .shore: return "米饭海岸"
         case .reversi: return "黑白棋"
         case .gomoku: return "五子棋"
@@ -27,16 +33,31 @@ enum MiniGameMode: String, CaseIterable, Sendable {
         case .gomoku: return "你执黑先行，连成五子获胜。点大肥鱼可以求提示。"
         case .tic: return "你用筷子 ×，本鲸用水圈 ○。三子连线获胜。点大肥鱼请她支招。"
         case .snake: return "方向键或 WASD 开游。吃米饭添小鲸，点大肥鱼可暂停。"
+        case .flight: return "点骰子或按空格掷骰。掷到 6 起飞并再掷一次，4 架饭碗飞机先回到中心就赢。点大肥鱼求提示。"
+        case .eightBall, .nineBall:
+            return "移动鼠标瞄准，按住鼠标（或空格）蓄力、松开出杆；← → 微调，拖右侧母球加塞。点大肥鱼求提示。"
         }
     }
 
     var isBoardGame: Bool {
-        self == .tic || self == .reversi || self == .gomoku
+        self == .tic || self == .reversi || self == .gomoku || self == .flight || isPool
+    }
+
+    var isPool: Bool { self == .eightBall || self == .nineBall }
+
+    var poolVariant: PoolVariant? {
+        switch self {
+        case .eightBall: return .eightBall
+        case .nineBall: return .nineBall
+        default: return nil
+        }
     }
 
     var aspectRatio: CGFloat {
         switch self {
         case .gomoku: return 1.06
+        case .flight: return 1.0
+        case .eightBall, .nineBall: return 2.2
         case .reversi: return 1.12
         case .tic: return 1.5
         case .shore: return 720.0 / 224.0
@@ -47,6 +68,8 @@ enum MiniGameMode: String, CaseIterable, Sendable {
     var preferredWidth: CGFloat {
         switch self {
         case .gomoku: return 540
+        case .flight: return 560
+        case .eightBall, .nineBall: return 980
         case .reversi: return 510
         case .tic: return 370
         case .shore, .snake: return 960
@@ -72,6 +95,12 @@ enum GameHitTarget: Hashable {
     case exit
     case resume
     case cell(Int)
+    /// Flight chess die.
+    case dice
+    /// Pool: the table (aim, charge, place the cue ball), the cue-tip picker and the difficulty switch.
+    case table
+    case spin
+    case level
 }
 
 // MARK: - MiniGames Controller
@@ -93,6 +122,20 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
     private(set) var reversiHint: Int?
     private(set) var gomoku = GomokuGame()
     private(set) var gomokuHint: Int?
+    private(set) var flight = FlightChess()
+    private(set) var flightHint: Int?
+    /// The plane being moved cell by cell: which one, the progress values it passes, and when it set off.
+    private(set) var flightAnimation: (side: Int, plane: Int, path: [Int], started: TimeInterval)?
+    /// Last roll shown on the die (it stays visible after the move), and whose it was.
+    private(set) var flightShownDie: (value: Int, side: Int)?
+    private(set) var flightBusy = false
+    static let flightStepDuration: TimeInterval = 0.11
+    private(set) var pool: PoolSession?
+    /// Pointer in view coordinates while it is over the game window (pool aims at it every frame).
+    private var pointerInView: CGPoint?
+    private var draggingSpin = false
+    private var lastPoolFrameKey = ""
+    private static var nextPoolBreaker = PoolRules.player
     private(set) var paused = false
 
     private(set) var hintText = "" {
@@ -125,7 +168,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         switch mode {
         case .shore: return shore.status == .won || shore.status == .lost
         case .snake: return train.status == .won || train.status == .lost
-        case .tic, .reversi, .gomoku: return false
+        case .tic, .reversi, .gomoku, .flight, .eightBall, .nineBall: return false
         }
     }
 
@@ -168,6 +211,16 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
             else if gomoku.turn == 1 { status = "轮到你落黑子" }
             else { status = "大肥鱼落子中…" }
             base = "黑 \(black) · 白 \(white)　\(status)"
+        case .flight:
+            let status: String
+            if flight.winner == FlightChess.player { status = "你赢了！" }
+            else if flight.winner == FlightChess.whale { status = "大肥鱼赢了！" }
+            else if flight.turn == FlightChess.whale { status = "大肥鱼掷骰中…" }
+            else if flight.die != nil { status = "选一架飞机" }
+            else { status = "轮到你掷骰子" }
+            base = "到家 你 \(flight.planesHome(FlightChess.player))/4 · 大肥鱼 \(flight.planesHome(FlightChess.whale))/4　\(status)"
+        case .eightBall, .nineBall:
+            base = pool?.statusText ?? ""
         }
         if let badge = deskPet?.library?.miniGameStats.hudBadge(for: mode) {
             return "\(base) · \(badge)"
@@ -262,6 +315,15 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         ticHint = nil
         reversiHint = nil
         gomokuHint = nil
+        flightHint = nil
+        flightAnimation = nil
+        flightShownDie = nil
+        flightBusy = false
+        pool?.cancel()
+        pool = nil
+        canvasView.removePoolBallLayers()
+        draggingSpin = false
+        lastPoolFrameKey = ""
         reversiFlipStarted = -1
         paused = false
         clock = 0
@@ -293,6 +355,12 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
             updateGomokuHintText()
             canvasView.rebuildLayout()
             emitLine("五子棋开局！你先下。", action: "gomoku")
+        case .flight:
+            flight = FlightChess()
+            canvasView.rebuildLayout()
+            emitLine("飞行棋开局！你先掷骰子。", action: "think")
+        case .eightBall, .nineBall:
+            startPool(nextMode)
         }
         canvasView.needsDisplay = true
         updateMouse()
@@ -303,6 +371,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
     func updateMouse(at screenPoint: CGPoint = NSEvent.mouseLocation) {
         guard let panel = window, panel.isVisible else { return }
         let point = canvasView.convert(panel.convertPoint(fromScreen: screenPoint), from: nil)
+        pointerInView = canvasView.bounds.contains(point) ? point : nil
         let overInteractive = canvasView.updateHover(at: point)
         let ignores = !overInteractive
         if panel.ignoresMouseEvents != ignores {
@@ -319,6 +388,27 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
 
     func tickFrame(at now: TimeInterval) {
         guard let panel = window, panel.isVisible else { return }
+
+        if mode.isPool, let pool {
+            pool.tick(now: now, pointer: pointerInView.map(canvasView.poolTablePoint(fromView:)))
+            let key = pool.frameKey + "|\(pool.physics.balls.filter(\.pocketed).count)"
+            if key != lastPoolFrameKey {
+                lastPoolFrameKey = key
+                canvasView.needsDisplay = true
+            }
+            // Rolling balls move as layers; the view itself only repaints when something else changes.
+            canvasView.syncPoolBallLayers()
+            if pool.phase != .rolling && pool.hasFallingBalls(at: now) { canvasView.needsDisplay = true }
+            return
+        }
+
+        if mode == .flight {
+            if let animation = flightAnimation {
+                if now - animation.started >= Double(animation.path.count) * Self.flightStepDuration { flightAnimation = nil }
+                canvasView.needsDisplay = true
+            }
+            return
+        }
 
         if mode == .reversi {
             if reversiFlipStarted >= 0 {
@@ -466,6 +556,10 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
             hintReversi()
         case .gomoku:
             hintGomoku()
+        case .flight:
+            hintFlight()
+        case .eightBall, .nineBall:
+            pool?.requestHint()
         case .tic:
             guard !ticThinking, TicTacToe.winningLine(ticBoard) == nil, !ticBoard.allSatisfy({ $0 != nil }) else { return }
             let reversed: [TicTacToe.Mark?] = ticBoard.map { $0 == .o ? .x : ($0 == .x ? .o : nil) }
@@ -492,12 +586,19 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
             close()
         case .resume:
             resume()
+        case .dice:
+            rollFlightForPlayer()
+        case .level:
+            cyclePoolLevel()
+        case .table, .spin:
+            break // handled as pointer presses (see `poolPointerDown`)
         case .cell(let idx):
             switch mode {
             case .tic: placeTic(idx)
             case .reversi: if reversi.turn == 1 { playReversi(idx) }
             case .gomoku: if gomoku.turn == 1 { playGomoku(idx) }
-            case .shore, .snake: break
+            case .flight: chooseFlightPlane(idx)
+            case .shore, .snake, .eightBall, .nineBall: break
             }
         }
     }
@@ -516,6 +617,23 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         let mods = event.modifierFlags.intersection([.command, .control, .option])
         guard mods.isEmpty else { return }
         if event.keyCode == 53 { close(); return }
+        if mode == .flight && (event.keyCode == 49 || event.keyCode == 36) { rollFlightForPlayer(); return } // Space, Return
+        if mode.isPool, let pool {
+            let fine = event.modifierFlags.contains(.shift) ? 1.5 : 0.15
+            switch event.keyCode {
+            case 123: pool.nudgeAim(by: -fine * .pi / 180)
+            case 124: pool.nudgeAim(by: fine * .pi / 180)
+            case 126: pool.setTip(CueTip(x: pool.tip.x, y: pool.tip.y + 0.25))
+            case 125: pool.setTip(CueTip(x: pool.tip.x, y: pool.tip.y - 0.25))
+            case 49, 36:
+                if !event.isARepeat {
+                    if pool.phase == .placing { pool.pointerDown(at: nil) } else { pool.startCharge() }
+                }
+            default: break
+            }
+            canvasView.needsDisplay = true
+            return
+        }
         guard !mode.isBoardGame else { return }
         if event.keyCode == 35 { // P
             if !event.isARepeat { pause(!paused) }
@@ -545,6 +663,10 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
     }
 
     func handleKeyUp(_ event: NSEvent) {
+        if mode.isPool {
+            if event.keyCode == 49 || event.keyCode == 36 { pool?.release() }
+            return
+        }
         if let dir = direction(for: event.keyCode) {
             heldKeys.remove(dir)
         }
@@ -763,6 +885,225 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         emitLine(hintText, action: "think")
     }
 
+    // MARK: - Pool
+
+    static let poolLevelKey = "minigames.pool.level"
+
+    private var savedPoolLevel: PoolLevel {
+        deskPet?.library.flatMap { try? $0.store.setting(Self.poolLevelKey) }
+            .flatMap { PoolLevel(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .normal
+    }
+
+    private func startPool(_ nextMode: MiniGameMode) {
+        guard let variant = nextMode.poolVariant else { return }
+        let breaker = Self.nextPoolBreaker
+        Self.nextPoolBreaker = 1 - breaker
+        let session = PoolSession(variant: variant, level: savedPoolLevel, breaker: breaker)
+        session.onHint = { [weak self] text in
+            guard let self else { return }
+            self.hintText = text
+            self.canvasView.needsDisplay = true
+        }
+        session.onLine = { [weak self] line, action in self?.emitLine(line, action: action) }
+        session.onGameOver = { [weak self] playerWon in
+            guard let self, let lib = self.deskPet?.library else { return }
+            self.notifyGameReward(lib.updateMiniGameStats { $0.recordBoard(nextMode, playerWon: playerWon, draw: false) })
+            self.canvasView.needsDisplay = true
+        }
+        pool = session
+        canvasView.rebuildLayout()
+        emitLine(variant == .eightBall ? "黑八开球！" : "九球开局！", action: "think")
+        session.start()
+    }
+
+    private func cyclePoolLevel() {
+        guard let pool else { return }
+        pool.level = pool.level.next
+        try? deskPet?.library?.store.set(Data(pool.level.rawValue.utf8), for: Self.poolLevelKey)
+        hintText = "大肥鱼 · 本鲸切换到「\(pool.level.title)」模式" + (pool.level == .easy ? "，会让着你一点。" : pool.level == .master ? "，小心了！" : "。")
+        canvasView.rebuildLayout()
+        canvasView.needsDisplay = true
+    }
+
+    func poolPointerDown(_ target: GameHitTarget, at point: CGPoint) {
+        guard let pool else { return }
+        if target == .spin {
+            draggingSpin = true
+            pool.setTip(canvasView.poolTip(at: point))
+        } else {
+            pool.pointerDown(at: canvasView.poolTablePoint(fromView: point))
+        }
+        canvasView.needsDisplay = true
+    }
+
+    func poolPointerDragged(_ point: CGPoint) {
+        guard let pool else { return }
+        pointerInView = point
+        if draggingSpin { pool.setTip(canvasView.poolTip(at: point)) }
+        canvasView.needsDisplay = true
+    }
+
+    func poolPointerUp(_ point: CGPoint) {
+        if draggingSpin { draggingSpin = false; return }
+        pool?.pointerUp()
+        canvasView.needsDisplay = true
+    }
+
+    // MARK: - Flight Chess Turns
+
+    var flightAwaitingChoice: Bool {
+        flight.turn == FlightChess.player && flight.die != nil && !flightBusy
+    }
+
+    /// Planes the player may click right now.
+    var flightSelectable: Set<Int> {
+        flightAwaitingChoice ? Set(flight.legalPlanes()) : []
+    }
+
+    private func rollFlightForPlayer() {
+        guard mode == .flight, flight.turn == FlightChess.player, flight.die == nil, !flightBusy else { return }
+        rollFlight(side: FlightChess.player)
+    }
+
+    private func rollFlight(side: Int) {
+        let value = Int.random(in: 1...6)
+        flightShownDie = (value, side)
+        flightHint = nil
+        flight.roll(value)
+        canvasView.rebuildLayout()
+        canvasView.needsDisplay = true
+        updateMouse()
+        let who = side == FlightChess.player ? "你" : "本鲸"
+        if flight.die == nil {
+            // Nothing could move; the turn already passed (or a 6 rolls again).
+            hintText = "大肥鱼 · \(who)掷出 \(value)，" + (flight.turn == side ? "没有能走的飞机，但掷到 6 可以再掷一次。" : "没有能走的飞机。")
+            continueFlight(after: 0.7)
+            return
+        }
+        let legal = flight.legalPlanes()
+        if side == FlightChess.whale {
+            hintText = "大肥鱼 · 本鲸掷出 \(value)！让我挑一架…"
+            flightBusy = true
+            replyTask?.cancel()
+            replyTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 550_000_000)
+                guard let self, !Task.isCancelled, self.mode == .flight, self.flight.turn == FlightChess.whale else { return }
+                self.flightBusy = false
+                if let plane = self.flight.suggestion() { self.moveFlight(plane) }
+            }
+        } else if legal.count == 1 {
+            hintText = "大肥鱼 · 你掷出 \(value)，只有一架能走，本鲸帮你推过去。"
+            flightBusy = true
+            replyTask?.cancel()
+            replyTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                guard let self, !Task.isCancelled, self.mode == .flight, self.flight.turn == FlightChess.player else { return }
+                self.flightBusy = false
+                self.moveFlight(legal[0])
+            }
+        } else {
+            hintText = "大肥鱼 · 你掷出 \(value)，点一架发光的饭碗飞机。"
+        }
+        canvasView.needsDisplay = true
+    }
+
+    private func chooseFlightPlane(_ plane: Int) {
+        guard flightSelectable.contains(plane) else { return }
+        moveFlight(plane)
+    }
+
+    private func moveFlight(_ plane: Int) {
+        guard let move = flight.move(plane: plane) else { return }
+        flightHint = nil
+        flightAnimation = (move.side, move.plane, move.path, ProcessInfo.processInfo.systemUptime)
+        flightBusy = true
+        canvasView.rebuildLayout()
+        canvasView.needsDisplay = true
+        updateMouse()
+        let duration = Double(move.path.count) * Self.flightStepDuration
+        replyTask?.cancel()
+        replyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((duration + 0.12) * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.mode == .flight else { return }
+            self.flightBusy = false
+            self.announceFlight(move)
+            self.canvasView.rebuildLayout()
+            self.canvasView.needsDisplay = true
+            self.updateMouse()
+            self.continueFlight(after: 0.45)
+        }
+    }
+
+    private func announceFlight(_ move: FlightChess.Move) {
+        let mine = move.side == FlightChess.player
+        if let winner = flight.winner {
+            if let lib = deskPet?.library {
+                notifyGameReward(lib.updateMiniGameStats { $0.recordBoard(.flight, playerWon: winner == FlightChess.player, draw: false) })
+            }
+            if winner == FlightChess.player {
+                hintText = "大肥鱼 · 四架都到家了，你赢啦！再来一盘？"
+                emitLine("哼，这盘算你运气好！", action: "frustrated")
+            } else {
+                hintText = "大肥鱼 · 本鲸的小鲸全回家吃饭啦，赢了！"
+                emitLine("本鲸的飞机全部到家，赢啦！", action: "celebrate")
+            }
+            return
+        }
+        var line: String?
+        var action = ""
+        if !move.captured.isEmpty {
+            line = mine ? "啊！本鲸的小鲸被撞回机库了…" : "撞到你啦，回机库去吧！"
+            action = mine ? "frustrated" : "celebrate"
+        } else if move.reachedGoal {
+            line = mine ? "一架饭碗飞机到家了！" : "本鲸的一只小鲸到家吃饭咯。"
+            action = mine ? "jump" : "rice"
+        } else if move.jumped {
+            line = mine ? "同色格，跳一下！" : "本鲸踩到同色格，嗖～"
+        } else if move.tookOff {
+            line = mine ? "起飞！" : "本鲸起飞啦！"
+        } else if move.bounced {
+            line = mine ? "多出来的步数弹回去了。" : "差一点，弹回去了…"
+        }
+        if let line {
+            hintText = "大肥鱼 · " + line
+            emitLine(line, action: action)
+        } else if flight.turn == FlightChess.player {
+            hintText = flight.sixes > 0 ? "大肥鱼 · 掷到 6，再掷一次！" : "大肥鱼 · 轮到你掷骰子啦。"
+        }
+    }
+
+    /// After a move or a pass: the whale takes its roll, or the player is told to roll again.
+    private func continueFlight(after delay: TimeInterval) {
+        guard mode == .flight, flight.winner == nil else { return }
+        if flight.turn == FlightChess.whale {
+            flightBusy = true
+            replyTask?.cancel()
+            replyTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard let self, !Task.isCancelled, self.mode == .flight, self.flight.turn == FlightChess.whale else { return }
+                self.flightBusy = false
+                self.rollFlight(side: FlightChess.whale)
+            }
+        } else if flight.turn == FlightChess.player && flight.sixes > 0 && flight.die == nil {
+            hintText = "大肥鱼 · 掷到 6，再掷一次！"
+            canvasView.needsDisplay = true
+        }
+    }
+
+    private func hintFlight() {
+        guard flight.turn == FlightChess.player, !flightBusy else { return }
+        guard flight.die != nil, let plane = flight.suggestion() else {
+            hintText = "大肥鱼 · 先点骰子掷一下吧。"
+            canvasView.needsDisplay = true
+            emitLine(hintText, action: "think")
+            return
+        }
+        flightHint = plane
+        hintText = "大肥鱼 · 本鲸建议走第 \(plane + 1) 架。"
+        canvasView.needsDisplay = true
+        emitLine(hintText, action: "think")
+    }
+
     // MARK: - Pet Speech & Reactions
 
     private func speak(_ text: String, action: String) {
@@ -790,7 +1131,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
         case "gomoku": deskPet.pet.react(.playGomoku)
         default: break
         }
-        if mode == .tic || mode == .gomoku {
+        if mode == .tic || mode == .gomoku || mode == .flight || mode.isPool {
             deskPet.gameSpeech(line)
         }
     }
@@ -802,6 +1143,7 @@ final class MiniGames: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        pool?.cancel()
         replyTask?.cancel(); replyTask = nil
         speechTask?.cancel(); speechTask = nil
         deskPet?.pet.gameClick = nil

@@ -75,7 +75,10 @@ final class StatusMenuController {
             ("tic", "井字棋"),
             ("snake", "贪吃鲸"),
             ("reversi", "黑白棋"),
-            ("gomoku", "五子棋")
+            ("gomoku", "五子棋"),
+            ("flight", "飞行棋"),
+            ("eightBall", "台球 · 黑八"),
+            ("nineBall", "台球 · 九球")
         ] {
             entry(in: games, title, nil, #selector(DeskPet.openMiniGame(_:))).representedObject = id
         }
